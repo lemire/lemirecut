@@ -2,15 +2,16 @@
 
 Generate clean, word-synced karaoke subtitles for any video, then burn them in.
 
-Two small scripts, a two-step workflow, full control over styling — powered by
+A few small scripts, full control over styling — powered by
 [`whisper-timestamped`](https://github.com/linto-ai/whisper-timestamped) for
 word-level timing, [`pysubs2`](https://pysubs2.readthedocs.io) for the `.ass`
 file, and `ffmpeg` (libass) for the render.
 
 ```
- record.py ──▶ video ──▶ generate_subs.py ──▶ subtitles.ass ──▶ burn_subs.py ──▶ subbed.mp4
- (optional:               (transcribe +          (review /         (render with
-  screen+cam)              word timing)           edit here)         libass)
+ record.py ──▶ video ──▶ generate_subs.py ──▶ review_subs.py ──▶ burn_subs.py ──▶ subbed.mp4
+ (optional:               (transcribe +         (Grok 4.6 if       (render with
+  screen+cam)              word timing)          credentials.txt,    libass, trim silence)
+                                                 then a review GUI)
 ```
 
 ---
@@ -46,8 +47,14 @@ One command — video in, subtitled video out:
 ./karaoke.sh IMG_20612.mov
 ```
 
-That runs both steps below and writes `IMG_20612_subbed.mp4`. Extra flags are
-forwarded to step 1, e.g. `./karaoke.sh IMG_20612.mov --model large-v3 --preset cyan`.
+That runs the steps below and writes `IMG_20612_subbed.mp4`. In the middle it
+pauses on a small GUI so you can fix any misheard words — **Save and continue**
+to apply, **Skip** to keep the transcript as-is. Drop an xAI key in
+`credentials.txt` (see below) and Grok 4.6 corrects the transcript first.
+Skip the pause with `--no-review` (it's also skipped automatically when
+there's no interactive terminal), or skip only Grok with `--no-grok`. Extra
+flags are forwarded to step 1, e.g.
+`./karaoke.sh IMG_20612.mov --model large-v3 --preset cyan`.
 
 Prefer to run the steps yourself (to review/edit the `.ass` in between)? Read on.
 
@@ -149,9 +156,54 @@ and Camera as with `record.py`.
 uv run generate_subs.py IMG_20612.mov
 ```
 
-This transcribes the audio and writes `IMG_20612.ass`. Open it in any text
-editor (or [Aegisub](https://aegisub.org)) to fix a word or nudge a timing —
-then continue to step 2.
+This transcribes the audio and writes `IMG_20612.ass` plus a flat
+`IMG_20612.words.json` (the word list with timings, used by the review step).
+
+### Step 1.5 — Review the transcript *(optional)*
+
+```bash
+uv run review_subs.py IMG_20612.words.json      # Grok (if keyed) + GUI
+uv run review_subs.py IMG_20612.words.json --print
+```
+
+Opens a small GUI so you can fix misheard words (Whisper loves to hear "Grok"
+as "Grog"). Corrections are written back onto the original timings — a line
+you leave the same length stays perfectly in sync; change a line's word count
+and only that line's timing is re-spread. Then rebuild the `.ass` from the
+corrected words (no re-transcribing):
+
+```bash
+uv run generate_subs.py IMG_20612.mov --from-words IMG_20612.words.json
+```
+
+`karaoke.sh` does this review-and-rebuild for you automatically. You can still
+edit the `.ass` directly in any text editor (or [Aegisub](https://aegisub.org))
+if you'd rather nudge timings by hand.
+
+### Grok 4.6 auto-correct — `credentials.txt`
+
+If a `credentials.txt` file is sitting next to these scripts (or in the
+current directory), the review step sends the subtitle lines to **Grok 4.6**
+*before* the GUI opens. Grok is told this is an automated Whisper transcript
+and asked to correct misheard words **while preserving the same lines** (so
+karaoke timings stay usable). The GUI then highlights what changed (yellow =
+differs from Whisper); you still have to **Save and continue** to apply, or
+**Revert to Whisper** / **Skip**.
+
+Create an API key at [console.x.ai](https://console.x.ai), then:
+
+```bash
+# either the raw key, one line:
+echo 'xai-...' > credentials.txt
+
+# or an env-style line (comments and blank lines are ignored):
+echo 'XAI_API_KEY=xai-...' > credentials.txt
+```
+
+The file is gitignored. `review_subs.py` looks for it next to the script, in
+the working directory, or next to the `.words.json`. Skip Grok for one run
+with `--no-grok` (also accepted by `karaoke.sh`). No file → no API call; the
+GUI still opens on the Whisper text.
 
 ### Step 2 — Burn them into the video
 
@@ -203,8 +255,10 @@ first  for  you  know  for  war  we  wanted
 | Flag | Default | Notes |
 |------|---------|-------|
 | `--no-trim` | off | keep the full video (default trims to the spoken range) |
+| `--exact-start` | off | start at the first word instead of snapping to where the audio actually begins |
 | `--exact-end` | off | cut at the last word instead of extending to the next silence |
 | `--pad` | `0.1` | seconds of lead/tail around the speech so words aren't clipped (`0` = exact cut) |
+| `--noise` | auto | silence threshold for trim detection, e.g. `-30dB` (default: derived from the file's peak level so ambient hiss isn't mistaken for speech) |
 | `--crf` | `18` | x264 quality — lower is better/larger |
 | `--preset` | `medium` | x264 speed preset |
 | `--fonts-dir` | — | extra font directory for libass |
@@ -215,8 +269,14 @@ first  for  you  know  for  war  we  wanted
 
 ## Tips
 
-- **Wrong words?** Re-run step 1 with `--model large-v3`, or just edit the
-  `.ass` text directly — the timings are preserved either way.
+- **Wrong words?** Fix them in the review GUI (`review_subs.py`, or the pause
+  `karaoke.sh` gives you). With `credentials.txt` present, Grok 4.6 proposes
+  corrections first (see above). You can also re-run step 1 with
+  `--model large-v3`, or edit the `.ass` text directly — the timings are
+  preserved either way.
+- **Video starts too early/late?** The trim snaps the start to where the audio
+  actually begins; on a noisy recording override the detection with
+  `--noise -30dB`, or disable it with `--exact-start` / `--no-trim`.
 - **Different vibe?** `--preset cyan --font "Avenir Next" --fontsize 72`.
 - **Fastest possible test run:** `--model small` (lower accuracy, seconds not
   minutes).
@@ -227,7 +287,9 @@ first  for  you  know  for  war  we  wanted
 |------|--|
 | `record.py` | record a window: mic + webcam PiP + mouse-following zoom |
 | `recordprompt.py` | same as `record.py`, plus a capture-excluded teleprompter overlay |
-| `karaoke.sh` | one-command wrapper — runs both steps |
-| `generate_subs.py` | Step 1 — transcribe → styled `.ass` |
-| `burn_subs.py` | Step 2 — burn `.ass` → mp4 |
+| `karaoke.sh` | one-command wrapper — transcribe → review → burn |
+| `generate_subs.py` | Step 1 — transcribe → styled `.ass` (+ `.words.json`); `--from-words` rebuilds |
+| `review_subs.py` | Step 1.5 — Grok 4.6 (if `credentials.txt`) + GUI, remap onto timings |
+| `burn_subs.py` | Step 2 — burn `.ass` → mp4, trimmed to the spoken range |
+| `credentials.txt` | optional xAI API key (gitignored) — turns on Grok 4.6 correction |
 | `README.md` | this file |

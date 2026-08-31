@@ -25,12 +25,12 @@ Then review/edit the .ass in any editor and burn it with burn_subs.py.
 """
 
 import argparse
+import json
 import os
 import re
 import sys
 
 import pysubs2
-import whisper_timestamped as whisper
 
 
 # --- Color presets: (base/unsung rgb, highlight/sung rgb) --------------------
@@ -110,6 +110,58 @@ def line_to_word_events(words, base_rgb, hi_rgb):
     return events
 
 
+def build_subs(words, args):
+    """Turn timestamped words into a karaoke SSAFile per the chosen mode."""
+    base_rgb, hi_rgb = PRESETS[args.preset]
+    subs = pysubs2.SSAFile()
+    subs.info["PlayResX"] = "1920"
+    subs.info["PlayResY"] = "1080"
+    subs.info["ScaledBorderAndShadow"] = "yes"
+
+    if args.mode == "sweep":
+        subs.styles["Karaoke"] = make_style(args, hi_rgb, base_rgb)
+        for line in build_lines(words, args.max_chars, args.max_gap, args.max_words):
+            subs.append(pysubs2.SSAEvent(
+                start=round(line[0]["start"] * 1000), end=round(line[-1]["end"] * 1000),
+                style="Karaoke", text=line_to_sweep(line)))
+    else:  # word-at-a-time
+        subs.styles["Karaoke"] = make_style(args, base_rgb, base_rgb)
+        for line in build_lines(words, args.max_chars, args.max_gap, args.max_words):
+            for start_ms, end_ms, text in line_to_word_events(line, base_rgb, hi_rgb):
+                subs.append(pysubs2.SSAEvent(start=start_ms, end=end_ms,
+                                             style="Karaoke", text=text))
+    return subs
+
+
+def transcribe_words(args):
+    """Run whisper-timestamped and return a flat [{text,start,end}, ...] list."""
+    import whisper_timestamped as whisper  # heavy import; skip it on --from-words
+
+    print(f"[1/3] loading whisper model '{args.model}' on {args.device} ...", flush=True)
+    model = whisper.load_model(args.model, device=args.device)
+
+    print(f"[2/3] transcribing {args.video} (this can take a while) ...", flush=True)
+    audio = whisper.load_audio(args.video)
+    result = whisper.transcribe(model, audio, language=args.lang, vad=args.vad,
+                                beam_size=5, best_of=5, verbose=False)
+    print(f"      language: {result.get('language', args.lang)}", flush=True)
+
+    # Whisper hallucinates broadcast boilerplate in trailing silence/noise
+    # ("Sous-titrage ST' 501", "subtitles by Amara.org", ...). Drop those
+    # segments — they were never spoken.
+    HALLUCINATIONS = re.compile(
+        r"(?i)sous-?titr|amara\.org|subtitles? by|closed captions?|"
+        r"merci d'avoir regard|thanks for watching")
+    segments = [s for s in result["segments"]
+                if not HALLUCINATIONS.search(s.get("text", ""))]
+    if len(segments) < len(result["segments"]):
+        print(f"      dropped {len(result['segments']) - len(segments)} "
+              "hallucinated segment(s)", flush=True)
+
+    return [{"text": w["text"], "start": w["start"], "end": w["end"]}
+            for seg in segments for w in seg.get("words", [])]
+
+
 def make_style(args, primary_rgb, secondary_rgb):
     style = pysubs2.SSAStyle()
     style.fontname = args.font
@@ -134,6 +186,9 @@ def main():
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("video", help="input video/audio file")
     p.add_argument("-o", "--output", help="output .ass path (default: <video>.ass)")
+    p.add_argument("--from-words", metavar="JSON", default=None,
+                   help="rebuild the .ass from an (edited) <video>.words.json "
+                        "instead of transcribing — used after transcript review")
     p.add_argument("--mode", default="word", choices=["word", "sweep"],
                    help="highlight style (default: word = one word at a time)")
     p.add_argument("--model", default="medium",
@@ -160,54 +215,30 @@ def main():
     if not os.path.exists(args.video):
         sys.exit(f"error: no such file: {args.video}")
     out = args.output or os.path.splitext(args.video)[0] + ".ass"
+    words_path = os.path.splitext(args.video)[0] + ".words.json"
 
-    print(f"[1/3] loading whisper model '{args.model}' on {args.device} ...", flush=True)
-    model = whisper.load_model(args.model, device=args.device)
+    if args.from_words:
+        # Rebuild path: reuse reviewed/edited word timings; no whisper needed.
+        with open(args.from_words, encoding="utf-8") as f:
+            words = json.load(f)
+        print(f"[1/1] rebuilding '{args.mode}' karaoke .ass from "
+              f"{args.from_words} ({len(words)} words) ...", flush=True)
+    else:
+        words = transcribe_words(args)
+        if not words:
+            sys.exit("error: no words with timestamps were produced.")
+        # Persist the flat word list so it can be reviewed/edited and the .ass
+        # rebuilt with --from-words without re-transcribing.
+        with open(words_path, "w", encoding="utf-8") as f:
+            json.dump(words, f, ensure_ascii=False, indent=1)
+        print(f"[3/3] building '{args.mode}' karaoke .ass ({len(words)} words) ...",
+              flush=True)
 
-    print(f"[2/3] transcribing {args.video} (this can take a while) ...", flush=True)
-    audio = whisper.load_audio(args.video)
-    result = whisper.transcribe(model, audio, language=args.lang, vad=args.vad,
-                                beam_size=5, best_of=5, verbose=False)
-    print(f"      language: {result.get('language', args.lang)}", flush=True)
-
-    # Whisper hallucinates broadcast boilerplate in trailing silence/noise
-    # ("Sous-titrage ST' 501", "subtitles by Amara.org", ...). Drop those
-    # segments — they were never spoken.
-    HALLUCINATIONS = re.compile(
-        r"(?i)sous-?titr|amara\.org|subtitles? by|closed captions?|"
-        r"merci d'avoir regard|thanks for watching")
-    segments = [s for s in result["segments"]
-                if not HALLUCINATIONS.search(s.get("text", ""))]
-    if len(segments) < len(result["segments"]):
-        print(f"      dropped {len(result['segments']) - len(segments)} "
-              "hallucinated segment(s)", flush=True)
-
-    words = [w for seg in segments for w in seg.get("words", [])]
-    if not words:
-        sys.exit("error: no words with timestamps were produced.")
-
-    base_rgb, hi_rgb = PRESETS[args.preset]
-    subs = pysubs2.SSAFile()
-    subs.info["PlayResX"] = "1920"
-    subs.info["PlayResY"] = "1080"
-    subs.info["ScaledBorderAndShadow"] = "yes"
-
-    print(f"[3/3] building '{args.mode}' karaoke .ass ({len(words)} words) ...", flush=True)
-    if args.mode == "sweep":
-        subs.styles["Karaoke"] = make_style(args, hi_rgb, base_rgb)
-        for line in build_lines(words, args.max_chars, args.max_gap, args.max_words):
-            subs.append(pysubs2.SSAEvent(
-                start=round(line[0]["start"] * 1000), end=round(line[-1]["end"] * 1000),
-                style="Karaoke", text=line_to_sweep(line)))
-    else:  # word-at-a-time
-        subs.styles["Karaoke"] = make_style(args, base_rgb, base_rgb)
-        for line in build_lines(words, args.max_chars, args.max_gap, args.max_words):
-            for start_ms, end_ms, text in line_to_word_events(line, base_rgb, hi_rgb):
-                subs.append(pysubs2.SSAEvent(start=start_ms, end=end_ms,
-                                             style="Karaoke", text=text))
-
+    subs = build_subs(words, args)
     subs.save(out)
     print(f"\n✓ wrote {out}  ({len(subs)} events)")
+    if not args.from_words:
+        print(f"  words: {words_path}")
     print(f"  then:  uv run burn_subs.py {args.video} {out}")
 
 

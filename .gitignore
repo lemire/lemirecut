@@ -3,11 +3,15 @@
 __pycache__/
 *.pyc
 
+# xAI API key used by review_subs.py (Grok 4.6 transcript correction)
+credentials.txt
+
 # Large media (inputs & rendered outputs) — regenerable, not for git
 *.mov
 *.mp4
 *.mkv
 *.wav
 
-# Generated subtitles (regenerable from the video)
+# Generated subtitles + transcript word list (regenerable from the video)
 *.ass
+*.words.json

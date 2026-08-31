@@ -89,6 +89,26 @@ def ass_spoken_range(path):
     return min(starts), max(ends)
 
 
+def noise_floor(ffmpeg, video, headroom=21.0, lo=-45.0, hi=-24.0, default="-35dB"):
+    """Pick a silencedetect threshold from the file's peak level.
+
+    A fixed threshold is fragile: on a noisy recording the ambient hiss sits
+    *above* it, so every frame reads as 'sound', the leading-silence trim never
+    fires, and the clip keeps its dead air at the head (the bug this fixes).
+    Speech peaks far above the noise floor, so anchoring the threshold a fixed
+    `headroom` below the file's peak separates hiss from speech across takes.
+    Result is clamped to a sane band and returned as an ffmpeg dB string.
+    """
+    r = subprocess.run(
+        [ffmpeg, "-hide_banner", "-i", video, "-af", "volumedetect",
+         "-f", "null", "-"], capture_output=True, text=True)
+    m = re.search(r"max_volume:\s*([-\d.]+) dB", r.stderr)
+    if not m:
+        return default
+    thr = max(lo, min(hi, float(m.group(1)) - headroom))
+    return f"{thr:.0f}dB"
+
+
 def _silence_intervals(ffmpeg, video, noise, min_dur):
     """Run silencedetect and return (starts, ends, duration) or (None, None, None)."""
     r = subprocess.run(
@@ -106,7 +126,7 @@ def _silence_intervals(ffmpeg, video, noise, min_dur):
     return starts, ends, duration
 
 
-def start_of_sound(ffmpeg, video, noise="-35dB", min_dur=0.5, head_tolerance=1.0):
+def start_of_sound(ffmpeg, video, noise=None, min_dur=0.5, head_tolerance=1.0):
     """Latest silence_end before which the audio holds less than
     `head_tolerance` seconds of total sound from the start of the file.
     Skips over short lead-in pauses but ignores stray blips (a lip smack, a
@@ -116,6 +136,8 @@ def start_of_sound(ffmpeg, video, noise="-35dB", min_dur=0.5, head_tolerance=1.0
     Symmetric to `end_of_sound`: Whisper's first-word timestamp is unreliable
     at the head of a take (it often pins to 0.0), so snap to the audio instead.
     """
+    if noise is None:
+        noise = noise_floor(ffmpeg, video)
     starts, ends, _ = _silence_intervals(ffmpeg, video, noise, min_dur)
     if not starts or not ends:
         return None
@@ -131,12 +153,14 @@ def start_of_sound(ffmpeg, video, noise="-35dB", min_dur=0.5, head_tolerance=1.0
     return best
 
 
-def end_of_sound(ffmpeg, video, noise="-35dB", min_dur=0.5, tail_tolerance=1.0):
+def end_of_sound(ffmpeg, video, noise=None, min_dur=0.5, tail_tolerance=1.0):
     """Earliest silence_start after which the audio holds less than
     `tail_tolerance` seconds of total sound through the end of the file.
     Skips over mid-speech pauses but ignores stray end-of-take blips (the
     Ctrl-C keystroke, a chair creak). None if the sound runs to the end.
     """
+    if noise is None:
+        noise = noise_floor(ffmpeg, video)
     starts, ends, duration = _silence_intervals(ffmpeg, video, noise, min_dur)
     if not starts or duration is None:
         return None
@@ -176,6 +200,9 @@ def main():
     p.add_argument("--pad", type=float, default=0.1,
                    help="seconds of lead/tail around the speech so words aren't "
                         "clipped (default: 0.1; use 0 for an exact cut)")
+    p.add_argument("--noise", default=None,
+                   help="silence threshold for trim detection, e.g. -30dB "
+                        "(default: auto, from the file's peak level)")
     p.add_argument("-y", "--yes", action="store_true", help="overwrite output")
     args = p.parse_args()
 
@@ -202,11 +229,16 @@ def main():
         else:
             start = max(0.0, rng[0] - args.pad)
             end = rng[1] + args.pad
+            # One volumedetect pass picks a threshold above the ambient hiss so
+            # background noise isn't mistaken for speech; both edge detectors
+            # reuse it.
+            noise = args.noise or noise_floor(ffmpeg, args.video)
+            print(f"silence threshold for trimming: {noise}", flush=True)
             # Whisper's first-word timestamp is unreliable at the head of a
             # take (it often pins to 0.0 while the speaker is still silent),
             # so snap the start to where the audio actually begins.
             if not args.exact_start:
-                sos = start_of_sound(ffmpeg, args.video)
+                sos = start_of_sound(ffmpeg, args.video, noise=noise)
                 if sos is not None and sos > start:
                     print(f"skipping leading silence: speech starts at "
                           f"{sos:.2f}s", flush=True)
@@ -216,7 +248,7 @@ def main():
             # cutting there chops the sound off. Extend the end to the next
             # real silence in the audio.
             if not args.exact_end:
-                eos = end_of_sound(ffmpeg, args.video)
+                eos = end_of_sound(ffmpeg, args.video, noise=noise)
                 if eos is None:
                     print("audio never goes quiet — keeping the tail",
                           flush=True)
