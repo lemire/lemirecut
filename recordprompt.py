@@ -29,6 +29,7 @@ Usage:
   uv run recordprompt.py --script talk.txt 1280x720 --no-zoom
   uv run recordprompt.py --script talk.txt --lines   # one line per advance
 """
+import json
 import math
 import os
 import re
@@ -562,6 +563,9 @@ def parse_args(argv):
     target_size = DEFAULT_SIZE
     zoom_enabled = True
     by_line = False
+    window_id = None
+    list_json = False
+    output = OUTPUT
     i = 0
     while i < len(argv):
         arg = argv[i]
@@ -578,6 +582,18 @@ def parse_args(argv):
             zoom_enabled = False
         elif arg == "--lines":
             by_line = True
+        elif arg == "--list-json":
+            list_json = True          # machine-readable window list (the GUI)
+        elif arg == "--window-id":
+            i += 1
+            window_id = int(argv[i])  # skip the interactive window menu
+        elif arg.startswith("--window-id="):
+            window_id = int(arg.split("=", 1)[1])
+        elif arg in ("-o", "--output"):
+            i += 1
+            output = argv[i]
+        elif arg.startswith("--output="):
+            output = arg.split("=", 1)[1]
         else:
             m = re.fullmatch(r"(\d+)x(\d+)", arg)
             if m:
@@ -585,23 +601,34 @@ def parse_args(argv):
             else:
                 search = arg
         i += 1
+    if list_json:
+        print(json.dumps(list_windows(search)))
+        sys.exit(0)
     if not script_path:
         sys.exit("Missing --script PATH\n\n" + __doc__.strip())
     if not os.path.isfile(script_path):
         sys.exit(f"Script not found: {script_path}")
-    return script_path, search, target_size, zoom_enabled, by_line
+    return (script_path, search, target_size, zoom_enabled, by_line,
+            window_id, output)
 
 
 # =================================================================== main
 ns_app = NSApplication.sharedApplication()
 ns_app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
 
-script_path, search, target_size, zoom_enabled, by_line = parse_args(sys.argv[1:])
+(script_path, search, target_size, zoom_enabled, by_line,
+ window_id, OUTPUT) = parse_args(sys.argv[1:])
 chunks = load_chunks(script_path, by_line=by_line)
 print(f"Script: {script_path}  ({len(chunks)} chunk{'s' if len(chunks) != 1 else ''})",
       flush=True)
 
 candidates = list_windows(search)
+if window_id is not None:
+    match = [c for c in candidates if c["id"] == window_id] or \
+            [c for c in list_windows() if c["id"] == window_id]
+    if not match:
+        sys.exit(f"No window with id {window_id} (it may have closed)")
+    candidates = match[:1]
 if not candidates:
     sys.exit("No matching window found" + (f" for {search!r}" if search else ""))
 

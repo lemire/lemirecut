@@ -6,6 +6,7 @@
 #     "ffmpeg-python",
 # ]
 # ///
+import json
 import math
 import os
 import re
@@ -172,16 +173,44 @@ def write_zoom_cmds(path, samples, t0, rw, rh, scale):
 search = None
 target_size = DEFAULT_SIZE
 zoom_enabled = True
-for arg in sys.argv[1:]:
+window_id = None
+list_json = False
+argv = sys.argv[1:]
+i = 0
+while i < len(argv):
+    arg = argv[i]
     m = re.fullmatch(r"(\d+)x(\d+)", arg)
     if arg == "--no-zoom":
         zoom_enabled = False
+    elif arg == "--list-json":
+        list_json = True          # machine-readable window list (used by the GUI)
+    elif arg == "--window-id":
+        i += 1
+        window_id = int(argv[i])  # pick a window without the interactive menu
+    elif arg.startswith("--window-id="):
+        window_id = int(arg.split("=", 1)[1])
+    elif arg in ("-o", "--output"):
+        i += 1
+        OUTPUT = argv[i]
+    elif arg.startswith("--output="):
+        OUTPUT = arg.split("=", 1)[1]
     elif m:
         target_size = (int(m.group(1)), int(m.group(2)))
     else:
         search = arg
+    i += 1
+
+if list_json:
+    print(json.dumps(list_windows(search)))
+    sys.exit(0)
 
 candidates = list_windows(search)
+if window_id is not None:
+    match = [c for c in candidates if c["id"] == window_id] or \
+            [c for c in list_windows() if c["id"] == window_id]
+    if not match:
+        sys.exit(f"No window with id {window_id} (it may have closed)")
+    candidates = match[:1]
 if not candidates:
     sys.exit("No matching window found" + (f" for {search!r}" if search else ""))
 

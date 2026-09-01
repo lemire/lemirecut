@@ -14,6 +14,9 @@ file, and `ffmpeg` (libass) for the render.
                                                  then a review GUI)
 ```
 
+Prefer a window to a terminal? `uv run karaoke_gui.py` drives every one of those
+steps — see [below](#everything-in-one-window--karaoke_guipy).
+
 ---
 
 
@@ -60,6 +63,35 @@ Prefer to run the steps yourself (to review/edit the `.ass` in between)? Read on
 
 ---
 
+## Everything in one window — `karaoke_gui.py`
+
+```bash
+uv run karaoke_gui.py
+```
+
+One GUI over all of the scripts: pick the window to record, transcribe, fix the
+words, hand-edit the `.ass`, burn. Every flag the command-line scripts accept has
+a control. The scripts stay the source of truth — each tab shells out to them and
+streams their output into the log at the bottom.
+
+At the top you set the **project video** once; the `.ass` and `.words.json` paths
+follow from it (override either if you keep them elsewhere).
+
+| Tab | What it does |
+|-----|--------------|
+| **Record** | Lists your windows (other Spaces included), then records the selected one — size, mouse zoom, output name, and the `recordprompt.py` teleprompter overlay with its script. **Stop** sends Ctrl-C, so the capture is finalized and composited, and the result becomes the project video. |
+| **Transcribe** | `generate_subs.py`: model, language, device, VAD, highlight mode, color preset, font/size/outline/shadow/margin, and the line-breaking limits. Also rebuilds the `.ass` from corrected words without transcribing again. |
+| **Review** | `review_subs.py` in-process: **Ask Grok 4.6** corrects the transcript (needs `credentials.txt`), changed lines are highlighted, and saving remaps the text onto the original word timings. |
+| **Subtitles** | Opens the `.ass` itself — add, duplicate, delete or retime events, edit the text and the override tags, shift the selection (or everything) by a few milliseconds, save or save-as. |
+| **Burn** | `burn_subs.py`: output path, CRF and x264 preset, the trim controls (`--no-trim`, `--exact-start`, `--exact-end`, `--pad`, `--noise`), extra fonts dir, ffmpeg path — then **Open result**. |
+| **Pipeline** | `karaoke.sh` in a window: transcribe → pause on the Review tab (with Grok, if keyed) → rebuild → burn. |
+
+> **Permissions:** Screen Recording, Microphone and Camera are granted to the app
+> that *launches* the GUI (your terminal), not to the scripts — the same grants
+> `record.py` needs when you run it directly.
+
+---
+
 ## Recording a screencast — `record.py`
 
 Don't have a video yet? `record.py` records one: a chosen window with
@@ -96,6 +128,12 @@ What happens on a run:
 | `<text>` | filter the window list (app name or title substring) |
 | `<W>x<H>` | resize the window to W×H points before recording (default `1280x720`) |
 | `--no-zoom` | disable the mouse-following zoom |
+| `--window-id <n>` | record that exact window, skipping the menu (what the GUI uses) |
+| `--list-json` | print the window list as JSON and exit |
+| `-o`, `--output <file>` | write somewhere other than `window_recording.mp4` |
+
+`recordprompt.py` accepts those three as well, on top of its own `--script`
+and `--lines`.
 
 **Permissions** (System Settings → Privacy & Security, all for your terminal
 app): **Screen Recording** (capture), **Microphone** (audio), **Camera**
@@ -285,6 +323,7 @@ first  for  you  know  for  war  we  wanted
 
 | File | |
 |------|--|
+| `karaoke_gui.py` | the GUI — record, transcribe, review, edit subtitles, burn |
 | `record.py` | record a window: mic + webcam PiP + mouse-following zoom |
 | `recordprompt.py` | same as `record.py`, plus a capture-excluded teleprompter overlay |
 | `karaoke.sh` | one-command wrapper — transcribe → review → burn |
