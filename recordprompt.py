@@ -27,6 +27,7 @@ Usage:
   uv run recordprompt.py --script talk.txt
   uv run recordprompt.py --script talk.txt safari
   uv run recordprompt.py --script talk.txt 1280x720 --no-zoom
+  uv run recordprompt.py --script talk.txt --keep-size   # don't resize the window
   uv run recordprompt.py --script talk.txt --lines   # one line per advance
 """
 import json
@@ -36,7 +37,9 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
+import unicodedata
 
 import objc
 from AppKit import (
@@ -151,6 +154,12 @@ class HotkeyPoller:
 
 
 # ------------------------------------------------------------------- helpers
+def fold(text):
+    """Lower-case, accent-free, letters and digits only: "notre teluq"
+    then matches "NotreTÉLUQ - Sommaire"."""
+    text = unicodedata.normalize("NFKD", text).casefold()
+    return "".join(c for c in text if c.isalnum())
+
 def list_windows(search_term=None):
     """List application windows on all Spaces, front-most Space first."""
     windows = CGWindowListCopyWindowInfo(
@@ -164,11 +173,16 @@ def list_windows(search_term=None):
         onscreen = bool(w.get("kCGWindowIsOnscreen", False))
         if w.get("kCGWindowLayer", 0) != 0 or owner in SYSTEM_OWNERS:
             continue
-        if b["Width"] < 200 or b["Height"] < 150:
+        # A window tucked into the Stage Manager strip or minimized to the Dock
+        # is reported with its thumbnail's bounds (~110x110 points), so a small
+        # *titled* window is still a real window; small nameless ones are
+        # toolbars and proxies.
+        stashed = b["Width"] < 200 or b["Height"] < 150
+        if stashed and not name:
             continue
-        if not onscreen and not name:
+        if not onscreen and not name:  # hidden nameless windows are rarely wanted
             continue
-        if search_term and search_term.lower() not in (owner + name).lower():
+        if search_term and fold(search_term) not in fold(owner + " " + name):
             continue
         results.append({
             "id": w["kCGWindowNumber"],
@@ -176,9 +190,11 @@ def list_windows(search_term=None):
             "owner": owner,
             "name": name,
             "onscreen": onscreen,
+            "stashed": stashed,  # bounds are the thumbnail's, not the window's
             "bounds": (int(b["X"]), int(b["Y"]), int(b["Width"]), int(b["Height"])),
         })
-    results.sort(key=lambda r: (not r["onscreen"], -(r["bounds"][2] * r["bounds"][3])))
+    results.sort(key=lambda r: (r["stashed"], not r["onscreen"],
+                                -(r["bounds"][2] * r["bounds"][3])))
     return results
 
 
@@ -190,6 +206,21 @@ def current_bounds(window_id):
             return int(b["X"]), int(b["Y"]), int(b["Width"]), int(b["Height"])
     return None
 
+
+def raise_window(pid, title):
+    """Bring one specific window of an app to the front via Accessibility
+    (activating the app alone leaves Stage Manager / multi-window apps free to
+    pick a different window).  Best effort: failures are silent."""
+    if not title:
+        return
+    safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
+    script = f'''
+    tell application "System Events"
+        set proc to first process whose unix id is {pid}
+        set win to first window of proc whose name is "{safe_title}"
+        perform action "AXRaise" of win
+    end tell'''
+    subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
 
 def resize_window(pid, title, width, height):
     """Resize a window to width x height points via the Accessibility API."""
@@ -580,6 +611,8 @@ def parse_args(argv):
             script_path = arg.split("=", 1)[1]
         elif arg == "--no-zoom":
             zoom_enabled = False
+        elif arg == "--keep-size":
+            target_size = None        # record the window as it is, no resize
         elif arg == "--lines":
             by_line = True
         elif arg == "--list-json":
@@ -656,8 +689,11 @@ running = NSRunningApplication.runningApplicationWithProcessIdentifier_(win["pid
 if running is not None:
     running.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
     time.sleep(2)
+    raise_window(win["pid"], win["name"])
+    if win["stashed"]:
+        time.sleep(1)  # Stage Manager / Dock un-stash animation
 
-if win["bounds"][2:4] != target_size:
+if target_size is not None and win["bounds"][2:4] != target_size:
     if resize_window(win["pid"], win["name"], *target_size):
         time.sleep(0.5)
 
@@ -843,7 +879,41 @@ for p in procs:
 
 prompter.close()
 
-print("\nRecording stopped, compositing...")
+print("\nRecording stopped, compositing (Ctrl-C is ignored until it finishes)...")
+
+def run_ffmpeg(out):
+    """ffmpeg.run(out, overwrite_output=True, quiet=True), but in its own
+    session so a stray Ctrl-C can't cut the composite short, and with a
+    progress line ("\\r"-updated, so the GUI log rewrites it in place)."""
+    try:
+        total = float(ffmpeg.probe(screen_file)["format"]["duration"])
+    except Exception:
+        total = 0.0
+    cmd = ffmpeg.compile(out, overwrite_output=True)
+    cmd[1:1] = ["-nostats", "-progress", "pipe:1"]
+    with tempfile.TemporaryFile() as err:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err,
+                             start_new_session=True, text=True)
+        done_s, speed = 0.0, ""
+        for line in p.stdout:
+            key, _, val = line.strip().partition("=")
+            if key == "out_time_us" and val.lstrip("-").isdigit():
+                done_s = max(int(val), 0) / 1e6
+            elif key == "speed":
+                speed = val.strip()
+            elif key == "progress":
+                pct = f"{100 * done_s / total:3.0f}%" if total else ""
+                print(f"\rcompositing  {fmt_time(done_s)} / {fmt_time(total)}"
+                      f"  {pct}  {speed}".rstrip() + "   ", end="", flush=True)
+        rc = p.wait()
+        print("\r" + " " * 60 + "\r", end="", flush=True)
+        if rc != 0:
+            err.seek(0)
+            raise ffmpeg.Error("ffmpeg", b"", err.read())
+
+def fmt_time(seconds):
+    m, s = divmod(int(seconds), 60)
+    return f"{m}:{s:02d}"
 
 # ----------------------------------------------------------------- composite
 # Mouse positions are global points; convert to window-local points using the
@@ -889,7 +959,7 @@ def screen_only(reason):
         streams.append(aud)
     out = ffmpeg.output(*streams, OUTPUT, **vopts,
                         **(AUDIO_ARGS if aud is not None else {}))
-    ffmpeg.run(out, overwrite_output=True, quiet=True)
+    run_ffmpeg(out)
     print(f"Saved {OUTPUT} ({reason})")
 
 
@@ -924,11 +994,8 @@ else:
     aud = audio_stream()
     streams = [video] + ([aud] if aud is not None else [])
     try:
-        ffmpeg.run(
-            ffmpeg.output(*streams, OUTPUT, vcodec="h264_videotoolbox",
-                          **(AUDIO_ARGS if aud is not None else {})),
-            overwrite_output=True, quiet=True,
-        )
+        run_ffmpeg(ffmpeg.output(*streams, OUTPUT, vcodec="h264_videotoolbox",
+                                 **(AUDIO_ARGS if aud is not None else {})))
         extras = [f"webcam offset {offset:+.2f}s", "prompter excluded"]
         if have_zoom:
             extras.append("zoom")

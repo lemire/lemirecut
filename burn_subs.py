@@ -109,6 +109,43 @@ def noise_floor(ffmpeg, video, headroom=21.0, lo=-45.0, hi=-24.0, default="-35dB
     return f"{thr:.0f}dB"
 
 
+def media_duration(ffmpeg, video):
+    """Container duration in seconds (from ffmpeg's banner), or None."""
+    r = subprocess.run([ffmpeg, "-hide_banner", "-i", video],
+                       capture_output=True, text=True)
+    m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", r.stderr)
+    if not m:
+        return None
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+
+
+def _fmt_time(seconds):
+    m, s = divmod(int(max(seconds, 0)), 60)
+    return f"{m}:{s:02d}"
+
+
+def run_with_progress(cmd, total):
+    """Run ffmpeg, printing a \\r-updated progress line (elapsed / total, %,
+    speed) from its -progress stream; stderr passes through as usual.  The
+    GUI log rewrites \\r lines in place and mirrors them in its status bar."""
+    cmd = cmd[:1] + ["-nostats", "-progress", "pipe:1"] + cmd[1:]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
+    done_s, speed = 0.0, ""
+    for line in p.stdout:
+        key, _, val = line.strip().partition("=")
+        if key == "out_time_us" and val.lstrip("-").isdigit():
+            done_s = max(int(val), 0) / 1e6
+        elif key == "speed":
+            speed = val.strip()
+        elif key == "progress":
+            pct = f"{100 * min(done_s / total, 1):3.0f}%" if total else ""
+            print(f"\rburning  {_fmt_time(done_s)} / {_fmt_time(total or 0)}"
+                  f"  {pct}  {speed}".rstrip() + "   ", end="", flush=True)
+    rc = p.wait()
+    print("\r" + " " * 60 + "\r", end="", flush=True)
+    return rc
+
+
 def _silence_intervals(ffmpeg, video, noise, min_dur):
     """Run silencedetect and return (starts, ends, duration) or (None, None, None)."""
     r = subprocess.run(
@@ -222,6 +259,7 @@ def main():
 
     # Decide whether/how to trim to the spoken range.
     trim_args, audio_args = [], ["-c:a", "copy"]
+    total = media_duration(ffmpeg, args.video)  # seconds of output, for progress
     if not args.no_trim:
         rng = ass_spoken_range(args.subs)
         if rng is None:
@@ -263,6 +301,9 @@ def main():
             trim_args = ["-ss", f"{start:.3f}"]
             if end is not None:
                 trim_args += ["-t", f"{end - start:.3f}"]
+                total = end - start
+            elif total is not None:
+                total -= start
             audio_args = ["-c:a", "aac", "-b:a", "192k"]
             shown = f"{end:.2f}s" if end is not None else "end of file"
             print(f"trimming to spoken range: {start:.2f}s .. {shown} "
@@ -280,7 +321,7 @@ def main():
         out,
     ]
     print("running:", " ".join(cmd), "\n", flush=True)
-    rc = subprocess.run(cmd).returncode
+    rc = run_with_progress(cmd, total)
     if rc == 0:
         print(f"\n✓ wrote {out}")
     else:

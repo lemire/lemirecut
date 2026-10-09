@@ -38,6 +38,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -53,7 +54,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
     QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
-    QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
+    QProgressBar, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
     QTextEdit, QVBoxLayout, QWidget,
 )
 
@@ -324,8 +325,9 @@ class RecordTab(Tab):
         self.table.setMinimumHeight(130)
         self.table.itemSelectionChanged.connect(self._selection_changed)
         pv.addWidget(self.table, 1)
-        pv.addWidget(hint("Windows on other Spaces are listed too — the chosen one is "
-                          "brought to the front before recording starts."))
+        pv.addWidget(hint("Windows on other Spaces, in the Stage Manager strip or "
+                          "minimized to the Dock (“stashed”) are listed too — the "
+                          "chosen one is brought to the front before recording starts."))
         layout.addWidget(picker, 1)
 
         opts = QGroupBox("Recording")
@@ -376,6 +378,8 @@ class RecordTab(Tab):
         self.stop_btn = QPushButton("Stop and composite")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.app.stop_job)
+        self.app.stop_sent.connect(lambda sent: self.stop_btn.setText(
+            "Compositing… (click again to kill)" if sent else "Stop and composite"))
         buttons.addWidget(self.start_btn)
         buttons.addWidget(self.stop_btn)
         buttons.addStretch(1)
@@ -440,8 +444,12 @@ class RecordTab(Tab):
             row = self.table.rowCount()
             self.table.insertRow(row)
             w, h = win["bounds"][2], win["bounds"][3]
-            cells = [win["owner"], win["name"] or "—", f"{w}×{h}",
-                     "current" if win["onscreen"] else "other space"]
+            if win.get("stashed"):       # Stage Manager strip / Dock: size unknown
+                size, where = "—", "stashed"
+            else:
+                size = f"{w}×{h}"
+                where = "current" if win["onscreen"] else "other space"
+            cells = [win["owner"], win["name"] or "—", size, where]
             for col, text in enumerate(cells):
                 item = QTableWidgetItem(text)
                 if col == 0:
@@ -455,6 +463,8 @@ class RecordTab(Tab):
 
     def start(self):
         win = self.selected_window()
+        self.app.log.append_line(
+            f"[Start clicked: {win['owner'] + ' — ' + win['name'] if win else 'no window selected'}]")
         if not win:
             QMessageBox.warning(self, "No window", "Pick a window to record.")
             return
@@ -472,11 +482,12 @@ class RecordTab(Tab):
             if self.by_line_cb.isChecked():
                 argv.append("--lines")
         argv += ["--window-id", str(win["id"])]
-        size = self.size_combo.currentText().strip()
         if self.keep_size.isChecked():
-            size = f"{win['bounds'][2]}x{win['bounds'][3]}"
-        if re.fullmatch(r"\d+x\d+", size):
-            argv.append(size)
+            argv.append("--keep-size")
+        else:
+            size = self.size_combo.currentText().strip()
+            if re.fullmatch(r"\d+x\d+", size):
+                argv.append(size)
         if not self.zoom_cb.isChecked():
             argv.append("--no-zoom")
         argv += ["--output", out]
@@ -1415,12 +1426,14 @@ class PipelineTab(Tab):
 # ----------------------------------------------------------------- window
 class Studio(QMainWindow):
     busy_changed = Signal(bool)
+    stop_sent = Signal(bool)     # True once Ctrl-C went out, False when idle again
 
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Karaoke Studio")
         self.resize(1080, 860)
         self._on_done = None
+        self._stop_sent = False
         self._ass_auto = True
         self._words_auto = True
 
@@ -1430,6 +1443,14 @@ class Studio(QMainWindow):
 
         self.log = LogPane()
         self.status = self.statusBar()
+        # Progress bar fed by the scripts' "\r"-updated lines ("burning  1:02 /
+        # 3:40   28%  1.4x", "compositing ..."): shown while a job reports a %.
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setFixedWidth(220)
+        self.progress.setTextVisible(True)
+        self.progress.hide()
+        self.status.addPermanentWidget(self.progress)
 
         root = QWidget()
         outer = QVBoxLayout(root)
@@ -1573,14 +1594,40 @@ class Studio(QMainWindow):
         return True
 
     def stop_job(self):
-        if self.runner.running:
-            self.log.append_line("[sending Ctrl-C]")
-            self.runner.send(signal.SIGINT)
+        if not self.runner.running:
+            return
+        if self._stop_sent:
+            # A recording is finalizing/compositing after the first Ctrl-C;
+            # another one would only cut that short.
+            answer = QMessageBox.question(
+                self, "Still finishing",
+                "Ctrl-C was already sent and the step is still finishing "
+                "(a recording is being composited).\n\nKill it anyway? "
+                "The output file would be lost.")
+            if answer == QMessageBox.StandardButton.Yes:
+                self.log.append_line("[killing]")
+                self.runner.send(signal.SIGTERM)
+            return
+        self._stop_sent = True
+        self.stop_btn.setText("Finishing… (click again to kill)")
+        self.stop_sent.emit(True)
+        self.log.append_line("[sending Ctrl-C]")
+        self.runner.send(signal.SIGINT)
+
+    PROGRESS_RE = re.compile(r"(\d{1,3})%")
 
     def _on_chunk(self, text, transient):
         self.log.append_line(text, transient)
+        if transient and text.strip():   # progress lines (compositing, burning)
+            self.status.showMessage(text.strip())
+            m = self.PROGRESS_RE.search(text)
+            if m:
+                self.progress.setValue(min(int(m.group(1)), 100))
+                self.progress.show()
 
     def _job_done(self, rc):
+        self.progress.hide()
+        self.progress.reset()
         self.log.append_line(f"[exit {rc}]" if rc else "[done]")
         self._set_busy(False)
         self.status.showMessage("done" if rc == 0 else f"failed (exit {rc})", 8000)
@@ -1589,7 +1636,10 @@ class Studio(QMainWindow):
             callback(rc)
 
     def _set_busy(self, busy):
+        self._stop_sent = False
+        self.stop_btn.setText("Stop (Ctrl-C)")
         self.stop_btn.setEnabled(busy)
+        self.stop_sent.emit(False)
         self.busy_changed.emit(busy)
 
     def closeEvent(self, event):
@@ -1606,6 +1656,13 @@ class Studio(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    def excepthook(kind, value, tb):  # show slot errors in the log, not just stderr
+        text = "".join(traceback.format_exception(kind, value, tb))
+        sys.stderr.write(text)
+        for w in app.topLevelWidgets():
+            if isinstance(w, Studio):
+                w.log.append_line(text.rstrip())
+    sys.excepthook = excepthook
     app.setApplicationName("Karaoke Studio")
     win = Studio()
     win.show()
