@@ -204,6 +204,7 @@ search = None
 target_size = DEFAULT_SIZE
 zoom_enabled = True
 window_id = None
+whole_screen = False
 list_json = False
 argv = sys.argv[1:]
 i = 0
@@ -214,6 +215,8 @@ while i < len(argv):
         zoom_enabled = False
     elif arg == "--keep-size":
         target_size = None        # record the window as it is, no resize
+    elif arg == "--screen":
+        whole_screen = True       # record the main display, not one window
     elif arg == "--list-json":
         list_json = True          # machine-readable window list (used by the GUI)
     elif arg == "--window-id":
@@ -236,53 +239,58 @@ if list_json:
     print(json.dumps(list_windows(search)))
     sys.exit(0)
 
-candidates = list_windows(search)
-if window_id is not None:
-    match = [c for c in candidates if c["id"] == window_id] or \
-            [c for c in list_windows() if c["id"] == window_id]
-    if not match:
-        sys.exit(f"No window with id {window_id} (it may have closed)")
-    candidates = match[:1]
-if not candidates:
-    sys.exit("No matching window found" + (f" for {search!r}" if search else ""))
-
-if len(candidates) == 1:
-    win = candidates[0]
+if whole_screen:
+    x, y = 0, 0  # the main display is the origin of the global coordinates
+    w, h = CGDisplayPixelsWide(CGMainDisplayID()), CGDisplayPixelsHigh(CGMainDisplayID())
+    print(f"Recording: entire screen ({w}×{h})")
 else:
-    for i, c in enumerate(candidates, 1):
-        title = f" — {c['name']}" if c["name"] else ""
-        marker = "" if c["onscreen"] else "  [other space]"
-        print(f"  [{i:2}] {c['owner']}{title}  ({c['bounds'][2]}×{c['bounds'][3]}){marker}")
-    while True:
-        try:
-            choice = input(f"Window to record [1-{len(candidates)}]: ").strip()
-        except (EOFError, KeyboardInterrupt):
-            sys.exit("\nCancelled.")
-        if choice.isdigit() and 1 <= int(choice) <= len(candidates):
-            break
-        print("Invalid choice.")
-    win = candidates[int(choice) - 1]
+    candidates = list_windows(search)
+    if window_id is not None:
+        match = [c for c in candidates if c["id"] == window_id] or \
+                [c for c in list_windows() if c["id"] == window_id]
+        if not match:
+            sys.exit(f"No window with id {window_id} (it may have closed)")
+        candidates = match[:1]
+    if not candidates:
+        sys.exit("No matching window found" + (f" for {search!r}" if search else ""))
 
-title = f" — {win['name']}" if win["name"] else ""
-print(f"Recording: {win['owner']}{title}")
+    if len(candidates) == 1:
+        win = candidates[0]
+    else:
+        for i, c in enumerate(candidates, 1):
+            title = f" — {c['name']}" if c["name"] else ""
+            marker = "" if c["onscreen"] else "  [other space]"
+            print(f"  [{i:2}] {c['owner']}{title}  ({c['bounds'][2]}×{c['bounds'][3]}){marker}")
+        while True:
+            try:
+                choice = input(f"Window to record [1-{len(candidates)}]: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                sys.exit("\nCancelled.")
+            if choice.isdigit() and 1 <= int(choice) <= len(candidates):
+                break
+            print("Invalid choice.")
+        win = candidates[int(choice) - 1]
 
-# The capture records the visible screen, so bring the chosen window to the front.
-app = NSRunningApplication.runningApplicationWithProcessIdentifier_(win["pid"])
-if app is not None:
-    app.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
-    time.sleep(2)  # let the Space-switch animation finish
-    raise_window(win["pid"], win["name"])
-    if win["stashed"]:
-        time.sleep(1)  # Stage Manager / Dock un-stash animation
+    title = f" — {win['name']}" if win["name"] else ""
+    print(f"Recording: {win['owner']}{title}")
 
-# Resize to a clean recording size (points; x2 pixels on Retina).
-if target_size is not None and win["bounds"][2:4] != target_size:
-    if resize_window(win["pid"], win["name"], *target_size):
-        time.sleep(0.5)
+    # The capture records the visible screen, so bring the chosen window to the front.
+    app = NSRunningApplication.runningApplicationWithProcessIdentifier_(win["pid"])
+    if app is not None:
+        app.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
+        time.sleep(2)  # let the Space-switch animation finish
+        raise_window(win["pid"], win["name"])
+        if win["stashed"]:
+            time.sleep(1)  # Stage Manager / Dock un-stash animation
 
-bounds = current_bounds(win["id"]) or win["bounds"]
-x, y, w, h = bounds
-print(f"Window is {w}×{h} at ({x},{y})")
+    # Resize to a clean recording size (points; x2 pixels on Retina).
+    if target_size is not None and win["bounds"][2:4] != target_size:
+        if resize_window(win["pid"], win["name"], *target_size):
+            time.sleep(0.5)
+
+    bounds = current_bounds(win["id"]) or win["bounds"]
+    x, y, w, h = bounds
+    print(f"Window is {w}×{h} at ({x},{y})")
 
 # Clamp to the display: a window hanging off-screen would give ffmpeg a
 # negative crop origin.
@@ -308,7 +316,6 @@ mic_file = ".mic_tmp.wav"
 screen_in = ffmpeg.input(
     "Capture screen 0",  # video only — the mic is its own process, see below
     f="avfoundation", framerate=FPS, capture_cursor=1,
-    thread_queue_size=1024,
 )
 # r/fps_mode: avfoundation only emits frames when the screen changes;
 # force constant frame rate so idle stretches don't leave timeline gaps.
@@ -320,8 +327,7 @@ screen_out = ffmpeg.output(
 # The microphone is NOT captured with ffmpeg. ffmpeg's avfoundation input
 # holds a single pending audio buffer and discards any that arrives before
 # the reader drains it, so it drops ~9% of buffers — measured as one lost
-# 12ms buffer roughly 5x a second, whatever thread_queue_size is set to
-# (the drop happens upstream of that queue). Those holes are the breakup.
+# 12ms buffer roughly 5x a second. Those holes are the breakup.
 # AVAudioRecorder buffers properly and measures 99.7% delivery.
 def start_mic(path):
     """Record the default input to 16-bit PCM. Returns (recorder, t0) with
@@ -346,7 +352,7 @@ def start_mic(path):
 
 cam_in = ffmpeg.input(
     "0",  # [0] Caméra MacBook Pro (matching by accented name fails)
-    f="avfoundation", framerate=30, thread_queue_size=1024,
+    f="avfoundation", framerate=30,
     video_size=(1920, 1080),  # tuple! ffmpeg-python unpacks a string into "1x9".
                               # Without size+format the camera opens at 3fps portrait.
     pixel_format="nv12",

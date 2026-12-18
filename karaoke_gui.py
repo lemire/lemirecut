@@ -13,7 +13,7 @@ Karaoke Studio — one window for everything the scripts in this repo do.
     uv run karaoke_gui.py
 
 Tabs:
-  Record      pick a window (with or without the teleprompter overlay) and
+  Record      pick a window or the entire screen (with or without the teleprompter overlay) and
               record it — record.py / recordprompt.py
   Transcribe  whisper-timestamped -> karaoke .ass (+ .words.json) with every
               styling flag exposed — generate_subs.py
@@ -294,7 +294,7 @@ def hint(text):
 
 # ------------------------------------------------------------------ record
 class RecordTab(Tab):
-    """record.py / recordprompt.py — pick a window and capture it."""
+    """record.py / recordprompt.py — capture a window or the entire screen."""
 
     SIZES = ["1280x720", "1920x1080", "1440x900", "1600x900", "1024x768"]
 
@@ -302,8 +302,11 @@ class RecordTab(Tab):
         super().__init__(app)
         layout = QVBoxLayout(self)
 
-        picker = QGroupBox("Window")
+        picker = QGroupBox("What to record")
         pv = QVBoxLayout(picker)
+        self.screen_cb = QCheckBox("entire screen (main display) instead of one window")
+        self.screen_cb.toggled.connect(self._update_source)
+        pv.addWidget(self.screen_cb)
         top = QHBoxLayout()
         self.filter_edit = QLineEdit()
         self.filter_edit.setPlaceholderText("filter by app or title (e.g. safari)")
@@ -336,7 +339,7 @@ class RecordTab(Tab):
         self.size_combo.setEditable(True)
         self.size_combo.addItems(self.SIZES)
         self.keep_size = QCheckBox("keep the window's current size")
-        self.keep_size.toggled.connect(lambda on: self.size_combo.setDisabled(on))
+        self.keep_size.toggled.connect(self._update_source)
         size_box = QWidget()
         sl = QHBoxLayout(size_box)
         sl.setContentsMargins(0, 0, 0, 0)
@@ -397,6 +400,14 @@ class RecordTab(Tab):
     def on_busy(self, busy):
         super().on_busy(busy)
         self.stop_btn.setEnabled(busy)
+
+    def _update_source(self):
+        """The window list and size only matter when recording one window."""
+        one_window = not self.screen_cb.isChecked()
+        self.filter_edit.setEnabled(one_window)
+        self.table.setEnabled(one_window)
+        self.keep_size.setEnabled(one_window)
+        self.size_combo.setEnabled(one_window and not self.keep_size.isChecked())
 
     def _prompter_toggled(self, on):
         self.script_row.setEnabled(on)
@@ -462,10 +473,14 @@ class RecordTab(Tab):
         self.app.status.showMessage(f"{len(windows)} window(s)", 4000)
 
     def start(self):
-        win = self.selected_window()
-        self.app.log.append_line(
-            f"[Start clicked: {win['owner'] + ' — ' + win['name'] if win else 'no window selected'}]")
-        if not win:
+        whole_screen = self.screen_cb.isChecked()
+        win = None if whole_screen else self.selected_window()
+        if whole_screen:
+            what = "entire screen"
+        else:
+            what = f"{win['owner']} — {win['name']}" if win else "no window selected"
+        self.app.log.append_line(f"[Start clicked: {what}]")
+        if not whole_screen and not win:
             QMessageBox.warning(self, "No window", "Pick a window to record.")
             return
         prompter = self.prompter_cb.isChecked()
@@ -481,13 +496,16 @@ class RecordTab(Tab):
             argv += ["--script", script_path]
             if self.by_line_cb.isChecked():
                 argv.append("--lines")
-        argv += ["--window-id", str(win["id"])]
-        if self.keep_size.isChecked():
-            argv.append("--keep-size")
+        if whole_screen:
+            argv.append("--screen")
         else:
-            size = self.size_combo.currentText().strip()
-            if re.fullmatch(r"\d+x\d+", size):
-                argv.append(size)
+            argv += ["--window-id", str(win["id"])]
+            if self.keep_size.isChecked():
+                argv.append("--keep-size")
+            else:
+                size = self.size_combo.currentText().strip()
+                if re.fullmatch(r"\d+x\d+", size):
+                    argv.append(size)
         if not self.zoom_cb.isChecked():
             argv.append("--no-zoom")
         argv += ["--output", out]

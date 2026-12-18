@@ -79,7 +79,7 @@ follow from it (override either if you keep them elsewhere).
 
 | Tab | What it does |
 |-----|--------------|
-| **Record** | Lists your windows (other Spaces included), then records the selected one — size, mouse zoom, output name, and the `recordprompt.py` teleprompter overlay with its script. **Stop** sends Ctrl-C, so the capture is finalized and composited, and the result becomes the project video. |
+| **Record** | Lists your windows (other Spaces included), then records the selected one, or the **entire screen** — size, mouse zoom, output name, and the `recordprompt.py` teleprompter overlay with its script. **Stop** sends Ctrl-C, so the capture is finalized and composited, and the result becomes the project video. |
 | **Transcribe** | `generate_subs.py`: model, language, device, VAD, highlight mode, color preset, font/size/outline/shadow/margin, and the line-breaking limits. Also rebuilds the `.ass` from corrected words without transcribing again. |
 | **Review** | `review_subs.py` in-process: **Ask Grok 4.6** corrects the transcript (needs `credentials.txt`), changed lines are highlighted, and saving remaps the text onto the original word timings. |
 | **Subtitles** | Opens the `.ass` itself — add, duplicate, delete or retime events, edit the text and the override tags, shift the selection (or everything) by a few milliseconds, save or save-as. |
@@ -102,6 +102,7 @@ Screen-Studio-style 2× zoom that follows the mouse.
 uv run record.py                     # pick a window from the menu
 uv run record.py safari              # only list windows matching "safari"
 uv run record.py 1920x1080           # resize the window to 1920×1080 first
+uv run record.py --screen            # record the entire screen (main display)
 uv run record.py --no-zoom           # keep a static framing
 ```
 
@@ -127,12 +128,13 @@ What happens on a run:
 |----------|--------|
 | `<text>` | filter the window list (app name or title substring) |
 | `<W>x<H>` | resize the window to W×H points before recording (default `1280x720`) |
+| `--screen` | record the entire main display instead of one window (no menu, no resize) |
 | `--no-zoom` | disable the mouse-following zoom |
 | `--window-id <n>` | record that exact window, skipping the menu (what the GUI uses) |
 | `--list-json` | print the window list as JSON and exit |
 | `-o`, `--output <file>` | write somewhere other than `window_recording.mp4` |
 
-`recordprompt.py` accepts those three as well, on top of its own `--script`
+`recordprompt.py` accepts all of these as well, on top of its own `--script`
 and `--lines`.
 
 **Permissions** (System Settings → Privacy & Security, all for your terminal
@@ -157,13 +159,15 @@ Same output as `record.py` (window + mic + webcam PiP + mouse zoom), plus a
 speaking. The overlay is **excluded from the recording**: the screen is
 captured with ScreenCaptureKit as a desktop-independent *window* stream (only
 that app window’s surface), so the floating prompter never appears in the
-video.
+video. With `--screen` it records the whole main display minus the prompter’s
+window.
 
 ```bash
 # talk.txt — blank line between chunks (or use --lines for one line per advance)
 uv run recordprompt.py --script talk.txt
 uv run recordprompt.py --script talk.txt safari
 uv run recordprompt.py --script talk.txt 1280x720 --no-zoom
+uv run recordprompt.py --script talk.txt --screen
 uv run recordprompt.py --script talk.txt --lines
 ```
 

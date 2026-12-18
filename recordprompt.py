@@ -14,8 +14,10 @@ overlay that is excluded from the capture.
 
 The screen is captured with ScreenCaptureKit as a *desktop-independent
 window* stream: only the chosen app window is recorded, so the floating
-prompter (a separate NSWindow) never appears in the video. The prompter
-also sets NSWindowSharingNone as a belt-and-suspenders measure.
+prompter (a separate NSWindow) never appears in the video. With --screen the
+whole main display is recorded and the prompter's window is explicitly
+excluded from the stream. The prompter also sets NSWindowSharingNone as a
+belt-and-suspenders measure.
 
 Hotkeys (polled from the HID keyboard state — work while any app has focus):
   Ctrl+Shift+→ / Ctrl+Shift+N   next chunk
@@ -28,6 +30,7 @@ Usage:
   uv run recordprompt.py --script talk.txt safari
   uv run recordprompt.py --script talk.txt 1280x720 --no-zoom
   uv run recordprompt.py --script talk.txt --keep-size   # don't resize the window
+  uv run recordprompt.py --script talk.txt --screen  # the entire screen
   uv run recordprompt.py --script talk.txt --lines   # one line per advance
 """
 import json
@@ -68,6 +71,7 @@ from Foundation import NSDate, NSObject, NSRunLoop, NSURL
 from Quartz import (
     CGDisplayCopyDisplayMode,
     CGDisplayModeGetPixelWidth,
+    CGDisplayPixelsHigh,
     CGDisplayPixelsWide,
     CGEventCreate,
     CGEventGetLocation,
@@ -333,6 +337,15 @@ def quartz_rect_to_cocoa(x, y, w, h):
     return NSMakeRect(float(x), float(cocoa_y), float(w), float(h))
 
 
+def menu_bar_height():
+    """Height of the main display's menu bar, in points (0 if auto-hidden)."""
+    for s in NSScreen.screens():
+        f, v = s.frame(), s.visibleFrame()
+        if f.origin.x == 0 and f.origin.y == 0:
+            return int(f.size.height - v.origin.y - v.size.height)
+    return 0
+
+
 def get_shareable_content():
     """Block until SCShareableContent is available (or fail)."""
     box = {}
@@ -368,12 +381,34 @@ def find_sc_window(content, window_id):
     return None
 
 
+def window_filter(window_id):
+    """Content filter recording one window's own surface, or None."""
+    sc_win = find_sc_window(get_shareable_content(), window_id)
+    if sc_win is None:
+        return None
+    return SCK.SCContentFilter.alloc().initWithDesktopIndependentWindow_(sc_win)
+
+
+def screen_filter(prompter_id):
+    """Content filter recording the main display minus the prompter, or None
+    (never fall back to a stream that would show the prompter)."""
+    content = get_shareable_content()
+    sc_display = next((d for d in content.displays()
+                       if d.displayID() == CGMainDisplayID()), None)
+    sc_prompter = find_sc_window(content, prompter_id)
+    if sc_display is None or sc_prompter is None:
+        return None
+    return SCK.SCContentFilter.alloc().initWithDisplay_excludingWindows_(
+        sc_display, [sc_prompter])
+
+
 # ----------------------------------------------------------------- prompter
 class Prompter:
     """Click-through floating overlay that sits on the recorded window.
 
     Capture excludes it because ScreenCaptureKit records only the target
-    window's own surface; sharingType=None is an extra safeguard.
+    window's own surface, or the display minus this window (--screen);
+    sharingType=None is an extra safeguard.
     """
 
     def __init__(self, chunks):
@@ -510,12 +545,11 @@ class RecordingDelegate(NSObject):
         self.finished = True
 
 
-def start_sck_window_capture(sc_window, out_path, width_px, height_px):
-    """Start a ScreenCaptureKit window stream writing H.264 to out_path.
+def start_sck_capture(filt, out_path, width_px, height_px):
+    """Record a ScreenCaptureKit content filter as H.264 into out_path.
 
     Returns (stream, recording_output, delegate).
     """
-    filt = SCK.SCContentFilter.alloc().initWithDesktopIndependentWindow_(sc_window)
     cfg = SCK.SCStreamConfiguration.alloc().init()
     cfg.setWidth_(width_px)
     cfg.setHeight_(height_px)
@@ -595,6 +629,7 @@ def parse_args(argv):
     zoom_enabled = True
     by_line = False
     window_id = None
+    whole_screen = False
     list_json = False
     output = OUTPUT
     i = 0
@@ -613,6 +648,8 @@ def parse_args(argv):
             zoom_enabled = False
         elif arg == "--keep-size":
             target_size = None        # record the window as it is, no resize
+        elif arg == "--screen":
+            whole_screen = True       # record the main display, not one window
         elif arg == "--lines":
             by_line = True
         elif arg == "--list-json":
@@ -642,7 +679,7 @@ def parse_args(argv):
     if not os.path.isfile(script_path):
         sys.exit(f"Script not found: {script_path}")
     return (script_path, search, target_size, zoom_enabled, by_line,
-            window_id, output)
+            window_id, whole_screen, output)
 
 
 # =================================================================== main
@@ -650,56 +687,65 @@ ns_app = NSApplication.sharedApplication()
 ns_app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
 
 (script_path, search, target_size, zoom_enabled, by_line,
- window_id, OUTPUT) = parse_args(sys.argv[1:])
+ window_id, whole_screen, OUTPUT) = parse_args(sys.argv[1:])
 chunks = load_chunks(script_path, by_line=by_line)
 print(f"Script: {script_path}  ({len(chunks)} chunk{'s' if len(chunks) != 1 else ''})",
       flush=True)
 
-candidates = list_windows(search)
-if window_id is not None:
-    match = [c for c in candidates if c["id"] == window_id] or \
-            [c for c in list_windows() if c["id"] == window_id]
-    if not match:
-        sys.exit(f"No window with id {window_id} (it may have closed)")
-    candidates = match[:1]
-if not candidates:
-    sys.exit("No matching window found" + (f" for {search!r}" if search else ""))
-
-if len(candidates) == 1:
-    win = candidates[0]
+if whole_screen:
+    win = None
+    qx, qy = 0, 0  # the main display is the origin of the global coordinates
+    qw, qh = CGDisplayPixelsWide(CGMainDisplayID()), CGDisplayPixelsHigh(CGMainDisplayID())
+    print(f"Recording: entire screen ({qw}×{qh})", flush=True)
+    # The menu bar is drawn above the prompter: start right below it.
+    bar = menu_bar_height()
+    bounds = (qx, qy + bar, qw, qh - bar)
 else:
-    for i, c in enumerate(candidates, 1):
-        title = f" — {c['name']}" if c["name"] else ""
-        marker = "" if c["onscreen"] else "  [other space]"
-        print(f"  [{i:2}] {c['owner']}{title}  ({c['bounds'][2]}×{c['bounds'][3]}){marker}")
-    while True:
-        try:
-            choice = input(f"Window to record [1-{len(candidates)}]: ").strip()
-        except (EOFError, KeyboardInterrupt):
-            sys.exit("\nCancelled.")
-        if choice.isdigit() and 1 <= int(choice) <= len(candidates):
-            break
-        print("Invalid choice.")
-    win = candidates[int(choice) - 1]
+    candidates = list_windows(search)
+    if window_id is not None:
+        match = [c for c in candidates if c["id"] == window_id] or \
+                [c for c in list_windows() if c["id"] == window_id]
+        if not match:
+            sys.exit(f"No window with id {window_id} (it may have closed)")
+        candidates = match[:1]
+    if not candidates:
+        sys.exit("No matching window found" + (f" for {search!r}" if search else ""))
 
-title = f" — {win['name']}" if win["name"] else ""
-print(f"Recording: {win['owner']}{title}", flush=True)
+    if len(candidates) == 1:
+        win = candidates[0]
+    else:
+        for i, c in enumerate(candidates, 1):
+            title = f" — {c['name']}" if c["name"] else ""
+            marker = "" if c["onscreen"] else "  [other space]"
+            print(f"  [{i:2}] {c['owner']}{title}  ({c['bounds'][2]}×{c['bounds'][3]}){marker}")
+        while True:
+            try:
+                choice = input(f"Window to record [1-{len(candidates)}]: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                sys.exit("\nCancelled.")
+            if choice.isdigit() and 1 <= int(choice) <= len(candidates):
+                break
+            print("Invalid choice.")
+        win = candidates[int(choice) - 1]
 
-running = NSRunningApplication.runningApplicationWithProcessIdentifier_(win["pid"])
-if running is not None:
-    running.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
-    time.sleep(2)
-    raise_window(win["pid"], win["name"])
-    if win["stashed"]:
-        time.sleep(1)  # Stage Manager / Dock un-stash animation
+    title = f" — {win['name']}" if win["name"] else ""
+    print(f"Recording: {win['owner']}{title}", flush=True)
 
-if target_size is not None and win["bounds"][2:4] != target_size:
-    if resize_window(win["pid"], win["name"], *target_size):
-        time.sleep(0.5)
+    running = NSRunningApplication.runningApplicationWithProcessIdentifier_(win["pid"])
+    if running is not None:
+        running.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
+        time.sleep(2)
+        raise_window(win["pid"], win["name"])
+        if win["stashed"]:
+            time.sleep(1)  # Stage Manager / Dock un-stash animation
 
-bounds = current_bounds(win["id"]) or win["bounds"]
-qx, qy, qw, qh = bounds
-print(f"Window is {qw}×{qh} at ({qx},{qy})")
+    if target_size is not None and win["bounds"][2:4] != target_size:
+        if resize_window(win["pid"], win["name"], *target_size):
+            time.sleep(0.5)
+
+    bounds = current_bounds(win["id"]) or win["bounds"]
+    qx, qy, qw, qh = bounds
+    print(f"Window is {qw}×{qh} at ({qx},{qy})")
 
 display = CGMainDisplayID()
 scale = CGDisplayModeGetPixelWidth(CGDisplayCopyDisplayMode(display)) // CGDisplayPixelsWide(display)
@@ -742,24 +788,30 @@ def _on_stop():
 hotkeys = HotkeyPoller(_on_next, _on_prev, _on_restart, _on_stop)
 
 # --------------------------------------------------------- shareable content
-content = get_shareable_content()
-sc_win = find_sc_window(content, win["id"])
-if sc_win is None:
+def make_filter():
+    if whole_screen:
+        return screen_filter(prompter.window.windowNumber())
+    return window_filter(win["id"])
+
+
+sc_filter = make_filter()
+if sc_filter is None:
     # Window list can lag after resize/Space switch; refresh once.
     time.sleep(0.5)
-    content = get_shareable_content()
-    sc_win = find_sc_window(content, win["id"])
-if sc_win is None:
+    sc_filter = make_filter()
+if sc_filter is None:
     prompter.close()
+    if whole_screen:
+        sys.exit("ScreenCaptureKit did not list the main display and the "
+                 "prompter window, so the prompter cannot be excluded.")
     sys.exit(
         f"Could not match window id {win['id']} in ScreenCaptureKit's list.\n"
         "Is the window still open and on-screen?"
     )
 
 # Prefer SCK's own scale for the stream dimensions.
-filt_probe = SCK.SCContentFilter.alloc().initWithDesktopIndependentWindow_(sc_win)
-sck_scale = filt_probe.pointPixelScale() or float(scale)
-cr = filt_probe.contentRect()
+sck_scale = sc_filter.pointPixelScale() or float(scale)
+cr = sc_filter.contentRect()
 rw = int(cr.size.width * sck_scale) & ~1
 rh = int(cr.size.height * sck_scale) & ~1
 if rw < 2 or rh < 2:
@@ -800,7 +852,7 @@ def start_mic(path):
 
 cam_in = ffmpeg.input(
     "0",
-    f="avfoundation", framerate=30, thread_queue_size=1024,
+    f="avfoundation", framerate=30,
     video_size=(1920, 1080),
     pixel_format="nv12",
 )
@@ -833,7 +885,7 @@ if cam_proc is None:
     print("Webcam capture failed to start — recording screen only.")
 
 mic_rec, t_mic = start_mic(mic_file)
-stream, rec_out, rec_delg = start_sck_window_capture(sc_win, screen_file, rw, rh)
+stream, rec_out, rec_delg = start_sck_capture(sc_filter, screen_file, rw, rh)
 t_screen = rec_delg.t0
 procs = [p for p in (cam_proc,) if p]
 
@@ -858,7 +910,7 @@ while not _stop["flag"]:
     loc = CGEventGetLocation(CGEventCreate(None))
     mouse_samples.append((time.monotonic(), loc.x, loc.y))
     # Keep the prompter glued to the window if it moves/resizes.
-    b = current_bounds(win["id"])
+    b = current_bounds(win["id"]) if win else None
     if b is not None and b != last_bounds:
         prompter.place_on_window(b)
         last_bounds = b
