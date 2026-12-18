@@ -1,5 +1,5 @@
 #!/bin/bash
-# Put "Karaoke Studio" in ~/Applications, so that it opens from Spotlight,
+# Put "Karaoke Studio" in /Applications, so that it opens from Spotlight,
 # Launchpad or the Dock like any other app.
 #
 #   ./install_app.sh
@@ -10,7 +10,9 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")" && pwd)"
-DEST="$HOME/Applications/Karaoke Studio.app"
+DEST="/Applications/Karaoke Studio.app"
+OLD="$HOME/Applications/Karaoke Studio.app"      # where it used to go
+[ -w /Applications ] || { echo "error: /Applications is not writable by this account" >&2; exit 1; }
 BUILD="$(mktemp -d)"
 trap 'rm -rf "$BUILD"' EXIT
 APP="$BUILD/Karaoke Studio.app"
@@ -49,8 +51,8 @@ PLIST
 plutil -lint -s "$APP/Contents/Info.plist"
 codesign --force --sign - "$APP" 2>/dev/null
 
-mkdir -p "$HOME/Applications"
 rm -rf "$DEST"
 mv "$APP" "$DEST"
+rm -rf "$OLD"
 echo "✓ installed $DEST"
 echo "  open it from Spotlight (⌘Space, \"Karaoke Studio\")"
