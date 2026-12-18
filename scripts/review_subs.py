@@ -18,11 +18,11 @@ are written back onto the original word timings — the karaoke sync is
 preserved.
 
 Usage:
-    uv run review_subs.py video.words.json            # Grok (if keyed) + GUI
-    uv run review_subs.py video.words.json --print     # just print, no edit
-    uv run review_subs.py video.words.json --no-grok   # skip Grok 4.6
-    uv run review_subs.py video.words.json --editor    # $EDITOR instead of GUI
-    uv run review_subs.py video.words.json --editor "code --wait"
+    uv run scripts/review_subs.py video.words.json            # Grok (if keyed) + GUI
+    uv run scripts/review_subs.py video.words.json --print     # just print, no edit
+    uv run scripts/review_subs.py video.words.json --no-grok   # skip Grok 4.6
+    uv run scripts/review_subs.py video.words.json --editor    # $EDITOR instead of GUI
+    uv run scripts/review_subs.py video.words.json --editor "code --wait"
 
 Editing rules:
   - Fix the words; keep one subtitle line per line.
@@ -142,11 +142,13 @@ def parse_edited_text(raw):
 
 
 def find_credentials_file(explicit=None, words_path=None):
-    """credentials.txt next to this script, the words file, or in cwd."""
+    """credentials.txt in the project folder, next to this script or the words
+    file, or in cwd."""
     if explicit:
         return explicit if os.path.isfile(explicit) else None
     here = os.path.dirname(os.path.abspath(__file__))
-    candidates = [os.path.join(here, "credentials.txt"),
+    candidates = [os.path.join(os.path.dirname(here), "credentials.txt"),
+                  os.path.join(here, "credentials.txt"),
                   os.path.join(os.getcwd(), "credentials.txt")]
     if words_path:
         candidates.append(os.path.join(os.path.dirname(os.path.abspath(words_path)),
@@ -452,7 +454,7 @@ def main():
     p.add_argument("--no-grok", action="store_true",
                    help="skip Grok 4.6 even if credentials.txt is present")
     p.add_argument("--credentials", default=None,
-                   help="path to credentials.txt (default: next to this script)")
+                   help="path to credentials.txt (default: in the project folder)")
     args = p.parse_args()
 
     if not os.path.exists(args.words):

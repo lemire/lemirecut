@@ -8,13 +8,15 @@
 # ]
 # ///
 """
-Karaoke Studio — one window for everything the scripts in this repo do.
+Karaoke Studio — the app: record, transcribe, review and burn in one window.
 
-    uv run karaoke_gui.py
+    ./install_app.sh                # once: installs "Karaoke Studio.app"
+    uv run scripts/karaoke_gui.py   # or straight from a terminal
 
-Tabs:
+Pages:
   Record      pick a window or the entire screen (with or without the teleprompter overlay) and
               record it — record.py / recordprompt.py
+  Pipeline    all of the steps below in order, pausing on the review tab
   Transcribe  whisper-timestamped -> karaoke .ass (+ .words.json) with every
               styling flag exposed — generate_subs.py
   Review      fix misheard words, optionally with Grok 4.6 first; corrections
@@ -22,10 +24,9 @@ Tabs:
   Subtitles   open the .ass and add / edit / delete / retime events directly
   Burn        render the subtitles into the video, trimmed to the spoken
               range — burn_subs.py
-  Pipeline    all of the above in order, pausing on the review tab
 
 The command-line scripts stay the source of truth: each tab shells out to them
-and streams their output into the log at the bottom (Stop sends Ctrl-C, which
+and streams their output into the log (Stop sends Ctrl-C, which
 is how a recording is finished and composited). Only the transcript review
 runs in-process, reusing review_subs.py's own functions.
 """
@@ -40,26 +41,28 @@ import subprocess
 import sys
 import traceback
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.abspath(__file__))   # the scripts
+ROOT = os.path.dirname(HERE)      # the project: recordings land here
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import pysubs2
-from PySide6.QtCore import QObject, Qt, QThread, Signal
+from PySide6.QtCore import QObject, QSettings, QSize, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import (
-    QAction, QColor, QFont, QKeySequence, QShortcut, QTextCharFormat,
+    QAction, QColor, QDesktopServices, QFont, QIcon, QKeySequence, QShortcut, QTextCharFormat,
     QTextCursor, QTextFormat,
 )
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
     QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
     QProgressBar, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
     QTextEdit, QVBoxLayout, QWidget,
 )
 
 # review_subs owns the transcript<->timings logic; reuse it rather than
 # reimplementing the remapping (and the Grok prompt) here.
+import karaoke_theme as theme
 from review_subs import (
     find_credentials_file, grok_correct, group_words, load_api_key,
     parse_edited_text, remap, transcript_text,
@@ -92,6 +95,18 @@ def child_env():
     env["PYTHONUNBUFFERED"] = "1"   # so the log updates while a step runs
     env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + env.get("PATH", "")
     return env
+
+
+def grok_key(words_path=None):
+    """The xAI key as (key, None), or (None, why there isn't one)."""
+    creds = find_credentials_file(words_path=words_path)
+    if not creds:
+        return None, "there is no credentials.txt"
+    try:
+        key = load_api_key(creds)
+    except (OSError, UnicodeDecodeError) as e:
+        return None, f"credentials.txt can't be read ({e})"
+    return (key, None) if key else (None, "credentials.txt has no key in it")
 
 
 def swap_ext(path, suffix):
@@ -163,6 +178,19 @@ class _Reader(QThread):
         self.ended.emit(self.proc.wait())
 
 
+def ask(parent, title, text, info, buttons):
+    """Modal question; returns the label clicked, or None for Cancel/Escape.
+    `buttons` is a list of (label, role); the first one is the default."""
+    box = QMessageBox(QMessageBox.Icon.Warning, title, text, parent=parent)
+    box.setInformativeText(info)
+    made = {box.addButton(label, role): label for label, role in buttons}
+    cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+    box.setDefaultButton(next(iter(made)))
+    box.setEscapeButton(cancel)
+    box.exec()
+    return made.get(box.clickedButton())
+
+
 class Runner(QObject):
     """Runs one child process at a time and streams its output."""
 
@@ -178,7 +206,7 @@ class Runner(QObject):
     def running(self):
         return self.proc is not None
 
-    def start(self, argv, cwd=HERE):
+    def start(self, argv, cwd=ROOT):
         # start_new_session gives the child its own process group, so Stop can
         # deliver SIGINT to it *and* to the ffmpeg processes it spawned — what
         # Ctrl-C does in a terminal, and what record.py needs to see in order
@@ -253,7 +281,7 @@ class Tab(QWidget):
             b.setEnabled(not busy)
 
     def browse_into(self, edit, caption, filt, save=False, directory=False):
-        start = edit.text().strip() or self.app.video() or HERE
+        start = edit.text().strip() or self.app.video() or ROOT
         start = os.path.dirname(start) if os.path.isfile(start) else start
         if directory:
             path = QFileDialog.getExistingDirectory(self, caption, start)
@@ -282,13 +310,24 @@ def make_form(parent):
     form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
     form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
     form.setFormAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+    form.setHorizontalSpacing(12)
+    form.setVerticalSpacing(9)
     return form
+
+
+def button(text, slot, kind=None):
+    """kind: "primary" (the page's main action), "danger" or "flat"."""
+    b = QPushButton(text)
+    b.clicked.connect(lambda: slot())
+    if kind:
+        b.setProperty("kind", kind)
+    return b
 
 
 def hint(text):
     label = QLabel(text)
     label.setWordWrap(True)
-    label.setStyleSheet("color: #666; font-size: 11px;")
+    label.setProperty("role", "dim")
     return label
 
 
@@ -301,10 +340,12 @@ class RecordTab(Tab):
     def __init__(self, app):
         super().__init__(app)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
 
         picker = QGroupBox("What to record")
         pv = QVBoxLayout(picker)
-        self.screen_cb = QCheckBox("entire screen (main display) instead of one window")
+        self.screen_cb = QCheckBox("Entire screen (main display) instead of one window")
         self.screen_cb.toggled.connect(self._update_source)
         pv.addWidget(self.screen_cb)
         top = QHBoxLayout()
@@ -313,7 +354,7 @@ class RecordTab(Tab):
         self.filter_edit.returnPressed.connect(self.refresh)
         self.refresh_btn = QPushButton("Refresh")
         self.refresh_btn.clicked.connect(self.refresh)
-        top.addWidget(QLabel("Filter:"))
+        top.addWidget(QLabel("Filter"))
         top.addWidget(self.filter_edit, 1)
         top.addWidget(self.refresh_btn)
         pv.addLayout(top)
@@ -324,13 +365,14 @@ class RecordTab(Tab):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.table.setMinimumHeight(130)
+        self.table.setMinimumHeight(150)
         self.table.itemSelectionChanged.connect(self._selection_changed)
         pv.addWidget(self.table, 1)
-        pv.addWidget(hint("Windows on other Spaces, in the Stage Manager strip or "
-                          "minimized to the Dock (“stashed”) are listed too — the "
-                          "chosen one is brought to the front before recording starts."))
+        pv.addWidget(hint("Windows on other Spaces or minimized are listed too. The one "
+                          "you choose is brought to the front before recording."))
         layout.addWidget(picker, 1)
 
         opts = QGroupBox("Recording")
@@ -338,7 +380,7 @@ class RecordTab(Tab):
         self.size_combo = QComboBox()
         self.size_combo.setEditable(True)
         self.size_combo.addItems(self.SIZES)
-        self.keep_size = QCheckBox("keep the window's current size")
+        self.keep_size = QCheckBox("Keep the window's current size")
         self.keep_size.toggled.connect(self._update_source)
         size_box = QWidget()
         sl = QHBoxLayout(size_box)
@@ -346,13 +388,36 @@ class RecordTab(Tab):
         sl.addWidget(self.size_combo)
         sl.addWidget(self.keep_size)
         sl.addStretch(1)
-        form.addRow("Window size:", size_box)
+        form.addRow("Window size", size_box)
 
-        self.zoom_cb = QCheckBox("2× zoom that follows the mouse")
+        self.zoom_cb = QCheckBox("Zoom that follows the mouse")
         self.zoom_cb.setChecked(True)
-        form.addRow("Effects:", self.zoom_cb)
+        self.zoom = QDoubleSpinBox()
+        self.zoom.setRange(1.0, 10.0)
+        self.zoom.setSingleStep(0.1)
+        self.zoom.setValue(2.0)
+        self.zoom.setSuffix("×")
+        self.zoom_cb.toggled.connect(self.zoom.setEnabled)
+        self.zoom_style = QComboBox()
+        self.zoom_style.addItem("in a window, upper right", "inset")
+        self.zoom_style.addItem("the whole picture", "full")
+        # Each style remembers its own level.
+        self._zoom_levels = {"inset": 2.0, "full": 1.5}
+        self.zoom.valueChanged.connect(lambda v: self._zoom_levels.__setitem__(
+            self.zoom_style.currentData(), v))
+        self.zoom_style.currentIndexChanged.connect(lambda _: self.zoom.setValue(
+            self._zoom_levels[self.zoom_style.currentData()]))
+        self.zoom_cb.toggled.connect(self.zoom_style.setEnabled)
+        zoom_box = QWidget()
+        zl = QHBoxLayout(zoom_box)
+        zl.setContentsMargins(0, 0, 0, 0)
+        zl.addWidget(self.zoom_cb)
+        zl.addWidget(self.zoom)
+        zl.addWidget(self.zoom_style)
+        zl.addStretch(1)
+        form.addRow("Effects", zoom_box)
 
-        self.prompter_cb = QCheckBox("teleprompter overlay (recordprompt.py)")
+        self.prompter_cb = QCheckBox("Teleprompter overlay")
         self.prompter_cb.toggled.connect(self._prompter_toggled)
         form.addRow("", self.prompter_cb)
 
@@ -363,8 +428,8 @@ class RecordTab(Tab):
             lambda: self.browse_into(self.script_edit, "Teleprompter script",
                                      "Text (*.txt *.md);;All files (*)"))
         self.script_row = path_row(self.script_edit, self.script_btn)
-        form.addRow("Script:", self.script_row)
-        self.by_line_cb = QCheckBox("advance one line at a time (--lines)")
+        form.addRow("Script", self.script_row)
+        self.by_line_cb = QCheckBox("Advance one line at a time")
         form.addRow("", self.by_line_cb)
 
         self.out_edit = QLineEdit("window_recording.mp4")
@@ -372,15 +437,13 @@ class RecordTab(Tab):
         out_btn.clicked.connect(
             lambda: self.browse_into(self.out_edit, "Save recording as",
                                      VIDEO_FILTER, save=True))
-        form.addRow("Output:", path_row(self.out_edit, out_btn))
+        form.addRow("Output", path_row(self.out_edit, out_btn))
         layout.addWidget(opts)
 
         buttons = QHBoxLayout()
-        self.start_btn = QPushButton("Start recording")
-        self.start_btn.clicked.connect(self.start)
-        self.stop_btn = QPushButton("Stop and composite")
+        self.start_btn = button("Start recording", self.start, "primary")
+        self.stop_btn = button("Stop and composite", self.app.stop_job, "danger")
         self.stop_btn.setEnabled(False)
-        self.stop_btn.clicked.connect(self.app.stop_job)
         self.app.stop_sent.connect(lambda sent: self.stop_btn.setText(
             "Compositing… (click again to kill)" if sent else "Stop and composite"))
         buttons.addWidget(self.start_btn)
@@ -388,10 +451,8 @@ class RecordTab(Tab):
         buttons.addStretch(1)
         layout.addLayout(buttons)
         layout.addWidget(hint(
-            "Stop sends Ctrl-C: the captures are finalized and composited into the "
-            "output file, which then becomes the project video. Screen Recording, "
-            "Microphone and Camera permission belong to whichever app launched this "
-            "GUI (your terminal), not to the scripts."))
+            "When you stop, the recording is assembled and becomes the project video. "
+            "macOS asks once for Screen Recording, Microphone and Camera access."))
 
         self.run_buttons = [self.start_btn, self.refresh_btn]
         self._prompter_toggled(False)
@@ -432,7 +493,7 @@ class RecordTab(Tab):
             argv.append(filt)
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            r = subprocess.run(argv, cwd=HERE, env=child_env(),
+            r = subprocess.run(argv, cwd=ROOT, env=child_env(),
                                capture_output=True, text=True, timeout=600)
         except Exception as e:                       # uv missing, timeout, ...
             self.app.log.append_line(f"window list failed: {e}")
@@ -506,17 +567,21 @@ class RecordTab(Tab):
                 size = self.size_combo.currentText().strip()
                 if re.fullmatch(r"\d+x\d+", size):
                     argv.append(size)
-        if not self.zoom_cb.isChecked():
+        if self.zoom_cb.isChecked():
+            argv += ["--zoom", f"{self.zoom.value():g}",
+                     "--zoom-style", self.zoom_style.currentData()]
+        else:
             argv.append("--no-zoom")
         argv += ["--output", out]
 
-        self._pending_output = out if os.path.isabs(out) else os.path.join(HERE, out)
+        self._pending_output = out if os.path.isabs(out) else os.path.join(ROOT, out)
         self.app.run(argv, on_done=self._finished, label="recording — Stop to finish")
 
     def _finished(self, rc):
         if rc == 0 and os.path.exists(self._pending_output):
-            self.app.set_video(self._pending_output)
-            self.app.log.append_line(f"project video is now {self._pending_output}")
+            if self.app.set_video(self._pending_output):
+                self.app.log.append_line(
+                    f"project video is now {self._pending_output}")
 
 
 # -------------------------------------------------------------- transcribe
@@ -526,38 +591,40 @@ class TranscribeTab(Tab):
     def __init__(self, app):
         super().__init__(app)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
 
         whisper = QGroupBox("Transcription")
         wf = make_form(whisper)
         self.model = QComboBox()
         self.model.setEditable(True)
         self.model.addItems(["tiny", "base", "small", "medium", "large-v3"])
-        self.model.setCurrentText("medium")
-        wf.addRow("Model:", self.model)
+        self.model.setCurrentText("large-v3")
+        wf.addRow("Model", self.model)
         self.lang = QComboBox()
         self.lang.setEditable(True)
         self.lang.addItems(["auto", "en", "fr", "es", "de", "it", "pt", "nl", "ja"])
-        wf.addRow("Language:", self.lang)
+        wf.addRow("Language", self.lang)
         self.device = QComboBox()
         self.device.addItems(["cpu", "mps", "cuda"])
-        wf.addRow("Device:", self.device)
+        wf.addRow("Device", self.device)
         self.vad = QComboBox()
         self.vad.addItems(["off", "auditok", "silero"])
-        wf.addRow("Voice activity:", self.vad)
-        wf.addRow("", hint("VAD segments on detected speech — fixes smeared timings "
-                           "around long pauses and dropped trailing speech."))
+        wf.addRow("Voice activity", self.vad)
+        wf.addRow("", hint("Voice activity detection helps when timings smear around "
+                           "long pauses or the last words are missing."))
         layout.addWidget(whisper)
 
         style = QGroupBox("Karaoke style")
         sf = make_form(style)
         self.mode = QComboBox()
         self.mode.addItems(["word", "sweep"])
-        sf.addRow("Highlight mode:", self.mode)
+        sf.addRow("Highlight mode", self.mode)
         self.preset = QComboBox()
         self.preset.addItems(["yellow", "cyan", "green", "pink", "orange"])
-        sf.addRow("Color preset:", self.preset)
+        sf.addRow("Color preset", self.preset)
         self.font = QLineEdit("Helvetica Neue")
-        sf.addRow("Font:", self.font)
+        sf.addRow("Font", self.font)
         self.fontsize = QSpinBox()
         self.fontsize.setRange(8, 300)
         self.fontsize.setValue(64)
@@ -580,7 +647,7 @@ class TranscribeTab(Tab):
             sl.addWidget(QLabel(label))
             sl.addWidget(w)
         sl.addStretch(1)
-        sf.addRow("Metrics:", sizes)
+        sf.addRow("Metrics", sizes)
 
         self.max_chars = QSpinBox()
         self.max_chars.setRange(8, 200)
@@ -600,22 +667,19 @@ class TranscribeTab(Tab):
             bl.addWidget(QLabel(label))
             bl.addWidget(w)
         bl.addStretch(1)
-        sf.addRow("Line breaks:", breaks)
+        sf.addRow("Line breaks", breaks)
         layout.addWidget(style)
 
         buttons = QHBoxLayout()
-        self.run_btn = QPushButton("Transcribe → .ass")
-        self.run_btn.clicked.connect(self.transcribe)
-        self.rebuild_btn = QPushButton("Rebuild .ass from words.json")
-        self.rebuild_btn.clicked.connect(self.rebuild)
+        self.run_btn = button("Transcribe", self.transcribe, "primary")
+        self.rebuild_btn = button("Rebuild subtitles only", self.rebuild)
         buttons.addWidget(self.run_btn)
         buttons.addWidget(self.rebuild_btn)
         buttons.addStretch(1)
         layout.addLayout(buttons)
         layout.addWidget(hint(
-            "Transcribing writes both the .ass and the flat <video>.words.json used "
-            "by the Review tab. Rebuilding re-renders the .ass from those (corrected) "
-            "words without transcribing again — restyle a finished video in seconds."))
+            "Rebuilding applies a new style to the words you already have, corrections "
+            "included, without transcribing again. It takes seconds."))
         layout.addStretch(1)
         self.run_buttons = [self.run_btn, self.rebuild_btn]
 
@@ -651,8 +715,12 @@ class TranscribeTab(Tab):
         video = self.app.require_video()
         if not video:
             return
-        self.app.run(self.build_argv(video, self.app.ass()),
-                     on_done=self._done, label="transcribing…")
+        review = self.app.review_tab
+        if not review.confirm_replace():
+            return
+        if self.app.run(self.build_argv(video, self.app.ass()),
+                        on_done=self._done, label="transcribing…"):
+            review.set_locked(True)
 
     def rebuild(self):
         video = self.app.require_video()
@@ -663,13 +731,18 @@ class TranscribeTab(Tab):
             QMessageBox.warning(self, "No word timings",
                                 f"{words} does not exist — transcribe first.")
             return
+        if self.app.review_tab.settle(rebuild=False) is None:
+            return
         self.app.run(self.build_argv(video, self.app.ass(), from_words=words),
                      on_done=self._done, label="rebuilding subtitles…")
 
     def _done(self, rc):
+        review = self.app.review_tab
+        review.set_locked(False)
         if rc == 0:
             self.app.subtitles_tab.load(self.app.ass(), quiet=True)
-            self.app.review_tab.load(self.app.words(), quiet=True)
+            if not review.dirty():
+                review.load(self.app.words(), quiet=True)
 
 
 # ------------------------------------------------------------------ review
@@ -689,31 +762,35 @@ class GrokThread(QThread):
 
 
 class ReviewTab(Tab):
-    """review_subs.py, in-process: fix misheard words, keep the timings."""
+    """review_subs.py, in-process: fix misheard words, keep the timings.
+
+    The editor's text only reaches the video once it is saved to words.json
+    and the .ass is rebuilt. settle() and before_burn() make sure corrections
+    are never left behind silently."""
 
     def __init__(self, app):
         super().__init__(app)
         self.words, self.groups, self.original_body = [], [], ""
         self.path = ""
-        self.grok_thread = None
+        self.grok_thread = None      # the pass we are waiting for, if any
+        self.locked = False          # a transcription is replacing the text
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
 
         self.banner = QFrame()
-        self.banner.setStyleSheet(
-            "QFrame { background: #FFF3BF; border: 1px solid #E5C77B; "
-            "border-radius: 6px; }")
+        self.banner.setObjectName("banner")
         bl = QHBoxLayout(self.banner)
         self.banner_label = QLabel("Pipeline paused for review.")
-        self.banner_label.setStyleSheet("border: none; color: #6B4E00;")
+        self.banner_label.setWordWrap(True)
         bl.addWidget(self.banner_label, 1)
-        self.continue_btn = QPushButton("Save and continue")
-        self.continue_btn.clicked.connect(lambda: self.app.pipeline_tab.resume(True))
+        self.continue_btn = button("Save and continue",
+                                   lambda: self.app.pipeline_tab.resume(True), "primary")
         self.skip_btn = QPushButton("Skip review")
         self.skip_btn.clicked.connect(lambda: self.app.pipeline_tab.resume(False))
         self.cancel_btn = QPushButton("Cancel pipeline")
         self.cancel_btn.clicked.connect(lambda: self.app.pipeline_tab.cancel())
         for b in (self.continue_btn, self.skip_btn, self.cancel_btn):
-            b.setStyleSheet("border: none;")
             bl.addWidget(b)
         self.banner.hide()
         layout.addWidget(self.banner)
@@ -724,8 +801,8 @@ class ReviewTab(Tab):
         browse = QPushButton("Browse…")
         browse.clicked.connect(self._browse)
         reload_btn = QPushButton("Reload")
-        reload_btn.clicked.connect(lambda: self.load(self.path_edit.text().strip()))
-        top.addWidget(QLabel("Word timings:"))
+        reload_btn.clicked.connect(self._reload)
+        top.addWidget(QLabel("Word timings"))
         top.addWidget(self.path_edit, 1)
         top.addWidget(browse)
         top.addWidget(reload_btn)
@@ -734,7 +811,7 @@ class ReviewTab(Tab):
         self.note = QLabel("Fix any misheard words. Keep one subtitle per line — "
                            "a line whose word count you keep stays exactly in sync.")
         self.note.setWordWrap(True)
-        self.note.setStyleSheet("color: #444; font-size: 12px;")
+        self.note.setProperty("role", "dim")
         layout.addWidget(self.note)
 
         self.editor = QPlainTextEdit()
@@ -745,10 +822,11 @@ class ReviewTab(Tab):
         self.editor.setFont(font)
         self.editor.setTabChangesFocus(True)
         self.editor.textChanged.connect(self.refresh_highlight)
+        layout.addWidget(self._find_bar())
         layout.addWidget(self.editor, 1)
 
         self.status_label = QLabel()
-        self.status_label.setStyleSheet("color: #555; font-size: 11px;")
+        self.status_label.setProperty("role", "dim")
         layout.addWidget(self.status_label)
 
         buttons = QHBoxLayout()
@@ -758,8 +836,8 @@ class ReviewTab(Tab):
         self.revert_btn.clicked.connect(self.revert)
         self.save_btn = QPushButton("Save word timings")
         self.save_btn.clicked.connect(lambda: self.save_words())
-        self.save_rebuild_btn = QPushButton("Save and rebuild .ass")
-        self.save_rebuild_btn.clicked.connect(self.save_and_rebuild)
+        self.save_rebuild_btn = button("Save and rebuild .ass", self.save_and_rebuild,
+                                       "primary")
         buttons.addWidget(self.grok_btn)
         buttons.addWidget(self.revert_btn)
         buttons.addStretch(1)
@@ -767,18 +845,21 @@ class ReviewTab(Tab):
         buttons.addWidget(self.save_rebuild_btn)
         layout.addLayout(buttons)
 
-        creds = find_credentials_file()
-        layout.addWidget(hint(
-            f"Grok 4.6 corrects the automated transcript while preserving the lines "
-            f"(key: {creds})" if creds else
-            "Add an xAI key to credentials.txt to enable the Grok 4.6 correction pass."))
-        self.grok_btn.setEnabled(bool(creds))
+        self.grok_hint = hint("")
+        layout.addWidget(self.grok_hint)
         self.run_buttons = [self.save_rebuild_btn]
 
     # -- loading -----------------------------------------------------------
     def _browse(self):
+        if self.settle() is None:
+            return
         path = self.browse_into(self.path_edit, "Open word timings", JSON_FILTER)
         if path:
+            self.load(path)
+
+    def _reload(self):
+        path = self.path_edit.text().strip()
+        if self.settle() is not None:
             self.load(path)
 
     def load(self, path, quiet=False):
@@ -810,6 +891,198 @@ class ReviewTab(Tab):
     def revert(self):
         self.editor.setPlainText(self.original_body)
 
+    # -- unsaved corrections -----------------------------------------------
+    def dirty(self):
+        text = self.editor.toPlainText()
+        return (bool(self.groups) and text != self.original_body
+                and "\n".join(parse_edited_text(text)) != self.original_body)
+
+    def _is_project(self):
+        """Is the loaded transcript the one the project's .ass comes from?"""
+        return bool(self.path) and (os.path.abspath(self.path)
+                                    == os.path.abspath(self.app.words()))
+
+    def settle(self, rebuild=True):
+        """Offer to save unsaved corrections. Returns "clean", "saved",
+        "discarded", or None when the user cancelled (or saving failed).
+
+        Saving also starts rebuilding the .ass unless rebuild=False, the
+        pipeline is paused (it rebuilds on its own), or a job is running (then
+        before_burn() notices that the .ass is out of date)."""
+        if not self.dirty():
+            return "clean"
+        rebuild = (rebuild and self._is_project() and os.path.exists(self.app.video())
+                   and not self.app.pipeline_tab.waiting
+                   and not self.app.runner.running)
+        save = "Save and rebuild .ass" if rebuild else "Save"
+        answer = ask(self, "Unsaved corrections",
+                     "The transcript has corrections that are not saved.",
+                     "Unless you save them, they will not appear in the video."
+                     + (" Rebuilding replaces any edits made in the Subtitles tab."
+                        if rebuild else ""),
+                     [(save, QMessageBox.ButtonRole.AcceptRole),
+                      ("Discard corrections", QMessageBox.ButtonRole.DestructiveRole)])
+        if answer is None:
+            return None
+        if answer != save:
+            self.revert()
+            return "discarded"
+        if not self.save_words():
+            return None
+        if rebuild:
+            self.rebuild_ass()
+        return "saved"
+
+    def confirm_replace(self):
+        """Before transcribing again: the current text is about to go away."""
+        if self.dirty() and not ask(
+                self, "Unsaved corrections",
+                "Transcribing again replaces the transcript.",
+                "Its unsaved corrections will be lost.",
+                [("Transcribe anyway", QMessageBox.ButtonRole.DestructiveRole)]):
+            return False
+        self.grok_thread = None      # a pending answer is about the old text
+        if self.dirty():
+            self.revert()
+        self._update_lock()
+        return True
+
+    def abandon_grok(self):
+        """True if no Grok pass is pending, or the user won't wait for it."""
+        if self.grok_thread is None:
+            return True
+        if not ask(self, "Grok is still working",
+                   "Grok 4.6 is still correcting the transcript.",
+                   "If you continue now, its corrections will not be in the video. "
+                   "Cancel to wait for them.",
+                   [("Continue without Grok", QMessageBox.ButtonRole.DestructiveRole)]):
+            return False
+        # The answer may have arrived while the question was open.
+        if self.grok_thread is not None:
+            self.grok_thread = None
+            self.note.setText("Grok's corrections were skipped.")
+            self._update_lock()
+        return True
+
+    def before_burn(self, burn):
+        """Call burn() once the .ass matches the reviewed transcript."""
+        if not self.abandon_grok():
+            return
+        result = self.settle(rebuild=False)
+        if result is None:
+            return
+        words, ass = self.app.words(), self.app.ass()
+        if result == "saved" and self._is_project():
+            return self.rebuild_ass(then=burn)
+        if (os.path.exists(words) and os.path.exists(ass)
+                and os.path.getmtime(words) > os.path.getmtime(ass)):
+            rebuild = "Rebuild and burn"
+            answer = ask(self, "Subtitles out of date",
+                         "The transcript was saved after the .ass was built.",
+                         "The .ass may lack your latest corrections. Rebuilding "
+                         "replaces any edits made in the Subtitles tab.",
+                         [(rebuild, QMessageBox.ButtonRole.AcceptRole),
+                          ("Burn as is", QMessageBox.ButtonRole.DestructiveRole)])
+            if answer is None:
+                return
+            if answer == rebuild:
+                return self.rebuild_ass(then=burn)
+        burn()
+
+    def set_locked(self, locked):
+        self.locked = locked
+        self._update_lock()
+
+    def grok_changed(self, ready):
+        self.grok_hint.setText(
+            "Grok 4.6 corrects the automated transcript while preserving the lines."
+            if ready else
+            "Corrections by Grok 4.6 are off: they need an xAI key. You can still "
+            "fix the words yourself.")
+        self._update_lock()
+
+    def _update_lock(self):
+        """No typing while Grok or a transcription is about to replace the text."""
+        waiting = self.locked or self.grok_thread is not None
+        self.editor.setReadOnly(waiting)
+        self.revert_btn.setEnabled(not waiting)
+        self.grok_btn.setEnabled(not waiting and self.app.grok_ready)
+
+    # -- find --------------------------------------------------------------
+    def _find_bar(self):
+        self.find_bar = QWidget()
+        row = QHBoxLayout(self.find_bar)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.find_edit = QLineEdit()
+        self.find_edit.setPlaceholderText("Find in transcript")
+        self.find_edit.setClearButtonEnabled(True)
+        self.find_edit.textChanged.connect(lambda: self.find_step(restart=True))
+        self.find_edit.returnPressed.connect(self.find_step)
+        self.find_count = QLabel()
+        self.find_count.setMinimumWidth(60)
+        self.find_count.setProperty("role", "dim")
+        prev_btn, next_btn = QPushButton("Previous"), QPushButton("Next")
+        prev_btn.clicked.connect(lambda: self.find_step(back=True))
+        next_btn.clicked.connect(lambda: self.find_step())
+        done_btn = QPushButton("Done")
+        done_btn.clicked.connect(self.close_find)
+        row.addWidget(self.find_edit, 1)
+        for w in (self.find_count, prev_btn, next_btn, done_btn):
+            row.addWidget(w)
+        self.find_bar.hide()
+        # Window shortcuts only fire while their parent is visible, so these
+        # work anywhere in the window, but only on this tab.
+        QShortcut(QKeySequence(QKeySequence.StandardKey.Find), self, self.open_find)
+        QShortcut(QKeySequence("Ctrl+G"), self, self.find_step)
+        QShortcut(QKeySequence("Ctrl+Shift+G"), self,
+                  lambda: self.find_step(back=True))
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self.find_bar, self.close_find)
+        return self.find_bar
+
+    def open_find(self):
+        picked = self.editor.textCursor().selectedText()
+        self.find_bar.show()
+        if picked and "\u2029" not in picked:      # not across lines
+            self.find_edit.setText(picked)
+        self.find_edit.setFocus()
+        self.find_edit.selectAll()
+        self.refresh_highlight()
+
+    def close_find(self):
+        self.find_bar.hide()
+        self.editor.setFocus()
+        self.refresh_highlight()
+
+    def _matches(self):
+        """Cursors selecting every match of the find field (ignoring case)."""
+        needle, doc, found = self.find_edit.text(), self.editor.document(), []
+        if needle and not self.find_bar.isHidden():
+            cur = doc.find(needle, 0)
+            while not cur.isNull():
+                found.append(cur)
+                cur = doc.find(needle, cur)
+        return found
+
+    def find_step(self, back=False, restart=False):
+        """Select the next/previous match, wrapping around. With restart
+        (typing in the field), the current match may be kept."""
+        if self.find_bar.isHidden():
+            return self.open_find()
+        matches = self._matches()
+        if matches:
+            here = self.editor.textCursor()
+            if back:
+                before = [m for m in matches
+                          if m.selectionStart() < here.selectionStart()]
+                target = before[-1] if before else matches[-1]
+            else:
+                at = here.selectionStart() if restart else here.selectionEnd()
+                target = next((m for m in matches if m.selectionStart() >= at),
+                              matches[0])
+            self.editor.setTextCursor(target)
+            self.editor.centerCursor()
+        self.refresh_highlight()
+
     # -- highlighting ------------------------------------------------------
     def refresh_highlight(self):
         original = self.original_body.split("\n") if self.original_body else []
@@ -823,7 +1096,7 @@ class ReviewTab(Tab):
         self.status_label.setText(" · ".join(bits))
 
         fmt = QTextCharFormat()
-        fmt.setBackground(QColor("#FFF3BF"))
+        fmt.setBackground(QColor(theme.colors["changed"]))
         fmt.setProperty(QTextFormat.Property.FullWidthSelection, True)
         extras = []
         block = self.editor.document().firstBlock()
@@ -839,6 +1112,26 @@ class ReviewTab(Tab):
                 extras.append(sel)
             i += 1
             block = block.next()
+
+        matches, here, current = self._matches(), self.editor.textCursor(), 0
+        for n, cur in enumerate(matches, 1):
+            sel = QTextEdit.ExtraSelection()
+            is_current = (cur.selectionStart() == here.selectionStart()
+                          and cur.selectionEnd() == here.selectionEnd())
+            if is_current:
+                current = n
+            sel.format.setBackground(QColor(theme.colors["match_now" if is_current else "match"]))
+            sel.format.setForeground(QColor("black" if is_current
+                                            else theme.colors["text"]))
+            sel.cursor = cur
+            extras.append(sel)
+        if not self.find_edit.text():
+            self.find_count.setText("")
+        elif not matches:
+            self.find_count.setText("not found")
+        else:
+            self.find_count.setText(f"{current} of {len(matches)}" if current
+                                    else f"{len(matches)} found")
         self.editor.setExtraSelections(extras)
 
     # -- Grok --------------------------------------------------------------
@@ -846,21 +1139,23 @@ class ReviewTab(Tab):
         if not self.groups:
             QMessageBox.warning(self, "Nothing to correct", "Load word timings first.")
             return
-        creds = find_credentials_file(words_path=self.path or None)
-        key = load_api_key(creds) if creds else None
-        if not key:
-            QMessageBox.warning(self, "No API key",
-                                "credentials.txt has no xAI key.")
+        key, why = grok_key(self.path or None)
+        if not key:              # it was there when the app last looked
+            self.note.setText(f"Grok can't correct the transcript: {why}.")
+            self.app.check_grok()
             return
-        self.grok_btn.setEnabled(False)
         self.note.setText("Asking Grok 4.6 to correct the transcript…")
         self.app.log.append_line("[grok] correcting the transcript…")
         self.grok_thread = GrokThread(self.original_body.split("\n"), key, self)
         self.grok_thread.finished_with.connect(self._grok_done)
+        self._update_lock()
         self.grok_thread.start()
 
     def _grok_done(self, lines, note, error):
-        self.grok_btn.setEnabled(True)
+        if self.sender() is not self.grok_thread:
+            return                   # abandoned: nobody is waiting for it
+        self.grok_thread = None
+        self._update_lock()
         if error:
             self.note.setText(f"Grok 4.6 failed ({error}) — keeping the Whisper text.")
             self.app.log.append_line(f"[grok] failed: {error}")
@@ -868,6 +1163,9 @@ class ReviewTab(Tab):
             self.editor.setPlainText("\n".join(lines))
             self.note.setText(note + "  Highlighted lines differ from Whisper.")
             self.app.log.append_line(f"[grok] {note}")
+            if self.dirty() and not self.isVisible():
+                self.app.status.showMessage(
+                    "Grok's corrections are in the Review tab — not saved yet")
         else:
             self.note.setText(note or "Grok returned nothing — keeping Whisper.")
         if self.app.pipeline_tab.waiting:
@@ -901,16 +1199,24 @@ class ReviewTab(Tab):
         return True
 
     def save_and_rebuild(self):
-        if not self.save_words():
-            return
+        if self.save_words():
+            self.rebuild_ass()
+
+    def rebuild_ass(self, then=None):
+        """Rebuild the .ass from the saved words, then call then() if it worked."""
         video = self.app.require_video()
         if not video:
             return
+        words = self.app.words() if then else self.path
+
+        def done(rc):
+            if rc == 0:
+                self.app.subtitles_tab.load(self.app.ass(), quiet=True)
+                if then:
+                    then()
         argv = self.app.transcribe_tab.build_argv(video, self.app.ass(),
-                                                  from_words=self.path)
-        self.app.run(argv, on_done=lambda rc: rc == 0 and
-                     self.app.subtitles_tab.load(self.app.ass(), quiet=True),
-                     label="rebuilding subtitles…")
+                                                  from_words=words)
+        self.app.run(argv, on_done=done, label="rebuilding subtitles…")
 
 
 # --------------------------------------------------------------- subtitles
@@ -926,6 +1232,8 @@ class SubtitlesTab(Tab):
         self.path = ""
         self._loading = False
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
 
         top = QHBoxLayout()
         self.path_edit = QLineEdit()
@@ -934,14 +1242,14 @@ class SubtitlesTab(Tab):
         browse.clicked.connect(self._browse)
         load_btn = QPushButton("Load")
         load_btn.clicked.connect(lambda: self.load(self.path_edit.text().strip()))
-        top.addWidget(QLabel("Subtitles:"))
+        top.addWidget(QLabel("Subtitles"))
         top.addWidget(self.path_edit, 1)
         top.addWidget(browse)
         top.addWidget(load_btn)
         layout.addLayout(top)
 
         self.info = QLabel("No subtitle file loaded.")
-        self.info.setStyleSheet("color: #555; font-size: 11px;")
+        self.info.setProperty("role", "dim")
         layout.addWidget(self.info)
 
         self.table = QTableWidget(0, len(self.COLS))
@@ -950,6 +1258,8 @@ class SubtitlesTab(Tab):
         self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         self.table.itemChanged.connect(self._item_changed)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
         layout.addWidget(self.table, 1)
 
         row = QHBoxLayout()
@@ -967,15 +1277,14 @@ class SubtitlesTab(Tab):
         self.shift_ms.setValue(100)
         self.shift_ms.setSuffix(" ms")
         row.addWidget(self.shift_ms)
-        shift_sel = QPushButton("selected")
+        shift_sel = QPushButton("Selected")
         shift_sel.clicked.connect(lambda: self.shift(False))
-        shift_all = QPushButton("all")
+        shift_all = QPushButton("All")
         shift_all.clicked.connect(lambda: self.shift(True))
         row.addWidget(shift_sel)
         row.addWidget(shift_all)
         row.addStretch(1)
-        self.save_btn = QPushButton("Save")
-        self.save_btn.clicked.connect(lambda: self.save())
+        self.save_btn = button("Save", self.save, "primary")
         save_as = QPushButton("Save as…")
         save_as.clicked.connect(self.save_as)
         row.addWidget(self.save_btn)
@@ -1033,7 +1342,7 @@ class SubtitlesTab(Tab):
             item = QTableWidgetItem(text)
             if col == 4:
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                item.setForeground(QColor("#666"))
+                item.setForeground(QColor(theme.colors["dim"]))
             self.table.setItem(row, col, item)
 
     def _item_changed(self, item):
@@ -1097,6 +1406,14 @@ class SubtitlesTab(Tab):
                     pass
         self._loading = False
 
+    def theme_changed(self):
+        self._loading = True         # recoloring isn't an edit
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 4)
+            if item:
+                item.setForeground(QColor(theme.colors["dim"]))
+        self._loading = False
+
     def _collect(self):
         """Table -> events; returns False (and complains) on a bad timestamp."""
         for row in range(self.table.rowCount()):
@@ -1144,6 +1461,8 @@ class BurnTab(Tab):
     def __init__(self, app):
         super().__init__(app)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
 
         out_box = QGroupBox("Output")
         of = make_form(out_box)
@@ -1153,7 +1472,7 @@ class BurnTab(Tab):
         out_btn.clicked.connect(
             lambda: self.browse_into(self.out_edit, "Save video as",
                                      VIDEO_FILTER, save=True))
-        of.addRow("File:", path_row(self.out_edit, out_btn))
+        of.addRow("File", path_row(self.out_edit, out_btn))
         self.crf = QSpinBox()
         self.crf.setRange(0, 51)
         self.crf.setValue(18)
@@ -1169,21 +1488,21 @@ class BurnTab(Tab):
         ql.addWidget(QLabel("x264 preset"))
         ql.addWidget(self.x264)
         ql.addStretch(1)
-        of.addRow("Quality:", quality)
-        self.overwrite = QCheckBox("overwrite an existing file (-y)")
+        of.addRow("Quality", quality)
+        self.overwrite = QCheckBox("Overwrite an existing file")
         self.overwrite.setChecked(True)
         of.addRow("", self.overwrite)
         layout.addWidget(out_box)
 
         trim_box = QGroupBox("Trimming")
         tf = make_form(trim_box)
-        self.trim = QCheckBox("trim to the spoken range")
+        self.trim = QCheckBox("Trim to the spoken range")
         self.trim.setChecked(True)
         self.trim.toggled.connect(self._trim_toggled)
         tf.addRow("", self.trim)
-        self.exact_start = QCheckBox("start exactly at the first word "
+        self.exact_start = QCheckBox("Start exactly at the first word "
                                      "(don't snap to where the audio begins)")
-        self.exact_end = QCheckBox("cut exactly at the last word "
+        self.exact_end = QCheckBox("Cut exactly at the last word "
                                    "(don't extend to the next silence)")
         tf.addRow("", self.exact_start)
         tf.addRow("", self.exact_end)
@@ -1201,7 +1520,7 @@ class BurnTab(Tab):
         el.addWidget(self.pad)
         el.addWidget(QLabel("silence threshold"))
         el.addWidget(self.noise, 1)
-        tf.addRow("Edges:", edges)
+        tf.addRow("Edges", edges)
         layout.addWidget(trim_box)
 
         adv = QGroupBox("Rendering")
@@ -1212,20 +1531,19 @@ class BurnTab(Tab):
         fonts_btn.clicked.connect(
             lambda: self.browse_into(self.fonts_dir, "Font directory", "",
                                      directory=True))
-        af.addRow("Fonts:", path_row(self.fonts_dir, fonts_btn))
+        af.addRow("Fonts", path_row(self.fonts_dir, fonts_btn))
         self.ffmpeg = QLineEdit()
         self.ffmpeg.setPlaceholderText("auto — /opt/homebrew/opt/ffmpeg-full/bin/ffmpeg")
         ff_btn = QPushButton("Browse…")
         ff_btn.clicked.connect(
             lambda: self.browse_into(self.ffmpeg, "ffmpeg binary", "All files (*)"))
-        af.addRow("ffmpeg:", path_row(self.ffmpeg, ff_btn))
+        af.addRow("ffmpeg", path_row(self.ffmpeg, ff_btn))
         af.addRow("", hint("The regular Homebrew ffmpeg has no libass and cannot burn "
                            "subtitles — install ffmpeg-full."))
         layout.addWidget(adv)
 
         buttons = QHBoxLayout()
-        self.run_btn = QPushButton("Burn subtitles into the video")
-        self.run_btn.clicked.connect(self.burn)
+        self.run_btn = button("Burn subtitles into the video", self.burn, "primary")
         self.open_btn = QPushButton("Open result")
         self.open_btn.setEnabled(False)
         self.open_btn.clicked.connect(self._open_result)
@@ -1276,6 +1594,9 @@ class BurnTab(Tab):
             QMessageBox.warning(self, "No subtitles",
                                 f"{ass} does not exist — transcribe first.")
             return
+        self.app.review_tab.before_burn(lambda: self._start(video, ass))
+
+    def _start(self, video, ass):
         self._last_output = self.output_for(video)
         self.app.run(self.build_argv(video, ass, self._last_output),
                      on_done=self._done, label="burning subtitles…")
@@ -1292,32 +1613,53 @@ class BurnTab(Tab):
 class PipelineTab(Tab):
     """karaoke.sh, with the review pause landing on the Review tab."""
 
+    STEPS = [("transcribe", "Transcribe the video"),
+             ("review", "Review the transcript"),
+             ("rebuild", "Rebuild the subtitles"),
+             ("burn", "Burn them into the video")]
+
     def __init__(self, app):
         super().__init__(app)
         self.waiting = False
         self._active = False
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
 
-        box = QGroupBox("Run the whole pipeline")
+        box = QGroupBox("Options")
         form = make_form(box)
-        self.grok_cb = QCheckBox("let Grok 4.6 correct the transcript first")
-        self.grok_cb.setChecked(bool(find_credentials_file()))
-        self.grok_cb.setEnabled(bool(find_credentials_file()))
-        self.review_cb = QCheckBox("pause on the Review tab before burning")
+        self.grok_cb = QCheckBox("Let Grok 4.6 correct the transcript first")
+        self.review_cb = QCheckBox("Pause on the Review tab before burning")
         self.review_cb.setChecked(True)
-        form.addRow("Review:", self.grok_cb)
+        form.addRow("Review", self.grok_cb)
         form.addRow("", self.review_cb)
         form.addRow("", hint("Transcription options come from the Transcribe tab, "
                              "render options from the Burn tab."))
         layout.addWidget(box)
 
-        self.steps_label = QLabel(self._steps_text("idle"))
-        self.steps_label.setStyleSheet("font-size: 13px;")
+        progress = QGroupBox("Steps")
+        rows = QVBoxLayout(progress)
+        rows.setSpacing(12)
+        self.steps = {}
+        for n, (key, label) in enumerate(self.STEPS, 1):
+            badge, text = QLabel(str(n)), QLabel(label)
+            badge.setFixedSize(24, 24)
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            badge.setProperty("role", "badge")
+            text.setProperty("role", "step")
+            line = QHBoxLayout()
+            line.setSpacing(12)
+            line.addWidget(badge)
+            line.addWidget(text, 1)
+            rows.addLayout(line)
+            self.steps[key] = (n, badge, text)
+        layout.addWidget(progress)
+        self.steps_label = hint("")
+        self.steps_label.hide()
         layout.addWidget(self.steps_label)
 
         buttons = QHBoxLayout()
-        self.run_btn = QPushButton("Run pipeline")
-        self.run_btn.clicked.connect(self.start)
+        self.run_btn = button("Run pipeline", self.start, "primary")
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.clicked.connect(self.cancel)
@@ -1328,39 +1670,33 @@ class PipelineTab(Tab):
         layout.addStretch(1)
         self.run_buttons = [self.run_btn]
 
-    def _steps_text(self, current):
-        steps = [("transcribe", "1. transcribe the video"),
-                 ("review", "2. review the transcript"),
-                 ("rebuild", "3. rebuild the subtitles"),
-                 ("burn", "4. burn them into the video")]
-        out = []
-        seen_current = False
-        for key, label in steps:
-            if key == current:
-                seen_current = True
-                out.append(f"▶ {label}")
-            elif seen_current or current == "idle":
-                out.append(f"   {label}")
-            else:
-                out.append(f"✓ {label}")
-        if current == "done":
-            out = [f"✓ {label}" for _, label in steps]
-        return "\n".join(out)
-
-    def _step(self, name):
-        self.steps_label.setText(self._steps_text(name))
+    def _step(self, current):
+        """Mark the steps before `current` as done; "done" marks them all."""
+        self.steps_label.hide()
+        keys = list(self.steps)
+        now = len(keys) if current == "done" else keys.index(current)
+        for i, (n, badge, text) in enumerate(self.steps.values()):
+            state = "done" if i < now else "now" if i == now else ""
+            badge.setText("✓" if state == "done" else str(n))
+            theme.restyle(badge, state=state)
+            theme.restyle(text, state=state)
 
     def start(self):
         video = self.app.require_video()
         if not video:
             return
+        if not self.app.review_tab.confirm_replace():
+            return
         self._active = True
         self.cancel_btn.setEnabled(True)
         self._step("transcribe")
         argv = self.app.transcribe_tab.build_argv(video, self.app.ass())
-        self.app.run(argv, on_done=self._after_transcribe, label="pipeline: transcribing…")
+        if self.app.run(argv, on_done=self._after_transcribe,
+                        label="pipeline: transcribing…"):
+            self.app.review_tab.set_locked(True)
 
     def _after_transcribe(self, rc):
+        self.app.review_tab.set_locked(False)
         if not self._active:
             return
         if rc != 0:
@@ -1382,14 +1718,27 @@ class PipelineTab(Tab):
         if self.grok_cb.isChecked():
             review.ask_grok()
 
+    def grok_changed(self, ready):
+        self.grok_cb.setEnabled(ready)
+        self.grok_cb.setChecked(ready)
+        self.grok_cb.setToolTip("" if ready else "Needs an xAI key in credentials.txt")
+
     def resume(self, save):
         """Called from the Review tab banner: continue (save) or skip."""
         if not self.waiting:
             return
+        if self.app.runner.running:
+            QMessageBox.warning(self, "Busy",
+                                "Another step is still running — stop it first.")
+            return
         review = self.app.review_tab
+        if not review.abandon_grok():
+            return
         if save:
             if not review.save_words():
                 return
+        elif review.settle() is None:
+            return
         self.waiting = False
         review.banner.hide()
         self._step("rebuild")
@@ -1426,13 +1775,15 @@ class PipelineTab(Tab):
         self.app.burn_tab._done(rc)
         self.app.status.showMessage(
             f"pipeline done → {self.app.burn_tab._last_output}", 10000)
+        self.app.burn_tab._open_result()
 
     def _fail(self, why):
         self._active = False
         self.waiting = False
         self.app.review_tab.banner.hide()
         self.cancel_btn.setEnabled(False)
-        self.steps_label.setText(f"pipeline stopped: {why}")
+        self.steps_label.setText(f"Pipeline stopped: {why}")
+        self.steps_label.show()
         self.app.status.showMessage(f"pipeline stopped: {why}", 10000)
 
     def cancel(self):
@@ -1449,7 +1800,7 @@ class Studio(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Karaoke Studio")
-        self.resize(1080, 860)
+        self.resize(1120, 820)
         self._on_done = None
         self._stop_sent = False
         self._ass_auto = True
@@ -1469,10 +1820,14 @@ class Studio(QMainWindow):
         self.progress.setTextVisible(True)
         self.progress.hide()
         self.status.addPermanentWidget(self.progress)
-
-        root = QWidget()
-        outer = QVBoxLayout(root)
-        outer.addWidget(self._project_bar())
+        self.status.setSizeGripEnabled(False)
+        self.stop_btn = button("Stop", self.stop_job, "danger")
+        self.stop_btn.hide()
+        self.log_btn = QPushButton("Log")
+        self.log_btn.setCheckable(True)
+        self.log_btn.setProperty("kind", "flat")
+        self.status.addPermanentWidget(self.stop_btn)
+        self.status.addPermanentWidget(self.log_btn)
 
         split = QSplitter(Qt.Orientation.Vertical)
         self.tabs = QTabWidget()
@@ -1482,64 +1837,237 @@ class Studio(QMainWindow):
         self.subtitles_tab = SubtitlesTab(self)
         self.burn_tab = BurnTab(self)
         self.pipeline_tab = PipelineTab(self)
-        for tab, name in ((self.record_tab, "Record"),
-                          (self.transcribe_tab, "Transcribe"),
-                          (self.review_tab, "Review"),
-                          (self.subtitles_tab, "Subtitles"),
-                          (self.burn_tab, "Burn"),
-                          (self.pipeline_tab, "Pipeline")):
+        self.pages = [
+            (self.record_tab, "Record", "Capture a window or the whole screen, "
+             "with your voice and webcam."),
+            (self.pipeline_tab, "Pipeline", "Turn the video into a subtitled one, "
+             "start to finish."),
+            (self.transcribe_tab, "Transcribe", "Turn speech into timed words, and "
+             "choose how the subtitles look."),
+            (self.review_tab, "Review", "Fix misheard words before they reach the "
+             "video."),
+            (self.subtitles_tab, "Subtitles", "Fine-tune individual subtitle "
+             "events."),
+            (self.burn_tab, "Burn", "Render the subtitles into the final video."),
+        ]
+        # The sidebar does the navigating; the tab widget only holds the pages.
+        self.tabs.tabBar().hide()
+        self.nav = QListWidget()
+        self.nav.setObjectName("nav")
+        self.nav.setIconSize(QSize(20, 20))
+        self.nav.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        for i, (tab, name, _) in enumerate(self.pages):
             self.tabs.addTab(tab, name)
-        split.addWidget(self.tabs)
+            self.nav.addItem(QListWidgetItem(name))
+            self.nav.item(i).setToolTip(f"⌘{i + 1}")
+            QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self,
+                      lambda i=i: self.tabs.setCurrentIndex(i))
+        self._last_tab = self.tabs.currentWidget()
+        self.tabs.currentChanged.connect(self._tab_changed)
+        self.nav.currentRowChanged.connect(self.tabs.setCurrentIndex)
 
-        log_box = QGroupBox("Log")
-        lv = QVBoxLayout(log_box)
+        self.title, self.subtitle = QLabel(), QLabel()
+        self.title.setProperty("role", "title")
+        self.subtitle.setProperty("role", "dim")
+        page = QWidget()
+        pl = QVBoxLayout(page)
+        pl.setContentsMargins(22, 18, 22, 14)
+        pl.setSpacing(4)
+        pl.addWidget(self.title)
+        pl.addWidget(self.subtitle)
+        pl.addSpacing(8)
+        pl.addWidget(self._grok_notice())
+        pl.addWidget(self._project_bar())
+        pl.addSpacing(4)
+        pl.addWidget(self.tabs, 1)
+        split.addWidget(page)
+
+        self.log_box = QWidget()
+        lv = QVBoxLayout(self.log_box)
+        lv.setContentsMargins(22, 0, 22, 12)
+        head = QHBoxLayout()
+        head.addWidget(hint("Output of the scripts"), 1)
+        head.addWidget(button("Clear", self.log.clear, "flat"))
+        lv.addLayout(head)
         lv.addWidget(self.log, 1)
-        bar = QHBoxLayout()
-        self.stop_btn = QPushButton("Stop (Ctrl-C)")
-        self.stop_btn.setEnabled(False)
-        self.stop_btn.clicked.connect(self.stop_job)
-        clear = QPushButton("Clear")
-        clear.clicked.connect(self.log.clear)
-        bar.addWidget(self.stop_btn)
-        bar.addWidget(clear)
-        bar.addStretch(1)
-        lv.addLayout(bar)
-        split.addWidget(log_box)
-        split.setSizes([580, 260])
+        self.log_btn.toggled.connect(self.log_box.setVisible)
+        self.log_box.hide()
+        split.addWidget(self.log_box)
+        split.setStretchFactor(0, 1)
+        split.setSizes([620, 200])
+        split.setChildrenCollapsible(False)
+
+        side = QWidget()
+        side.setObjectName("side")
+        side.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        side.setFixedWidth(190)
+        sl = QVBoxLayout(side)
+        sl.setContentsMargins(12, 18, 12, 12)
+        sl.setSpacing(14)
+        brand = QHBoxLayout()
+        logo = QLabel()
+        logo.setPixmap(QIcon(os.path.join(ROOT, "app", "icon.png")).pixmap(
+            QSize(30, 30), 2.0))
+        name = QLabel("Karaoke Studio")
+        name.setObjectName("brand")
+        brand.addWidget(logo)
+        brand.addWidget(name, 1)
+        sl.addLayout(brand)
+        sl.addWidget(self.nav, 1)
+
+        root = QWidget()
+        outer = QHBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(side)
         outer.addWidget(split, 1)
         self.setCentralWidget(root)
+        self._sync_nav()
+        self.theme_changed()
 
-        quit_action = QAction("Quit", self)
-        quit_action.setShortcut(QKeySequence.StandardKey.Quit)
-        quit_action.triggered.connect(self.close)
-        self.addAction(quit_action)
+        self._menus()
         QShortcut(QKeySequence("Ctrl+."), self, self.stop_job)
 
         self.log.append_line(f"Karaoke Studio — scripts in {HERE}")
         self.log.append_line(f"uv: {UV}")
+        self.grok_ready = None       # not checked yet
+        self.check_grok()
+
+    # -- menus and guide ---------------------------------------------------
+    def _menus(self):
+        """The guide is in the application menu and, as usual on a Mac, in Help."""
+        menu = self.menuBar().addMenu("Help")
+        for role in (QAction.MenuRole.ApplicationSpecificRole, QAction.MenuRole.NoRole):
+            action = QAction("How to Use Karaoke Studio", self)
+            action.setMenuRole(role)
+            action.triggered.connect(lambda: self.show_guide())
+            menu.addAction(action)
+        action.setShortcut(QKeySequence.StandardKey.HelpContents)
+        quit_action = QAction("Quit Karaoke Studio", self)
+        quit_action.setMenuRole(QAction.MenuRole.QuitRole)
+        quit_action.setShortcut(QKeySequence.StandardKey.Quit)
+        quit_action.triggered.connect(self.close)
+        menu.addAction(quit_action)
+        self.guide = None
+
+    def show_guide(self):
+        if self.guide:
+            self.guide.close()
+            self.guide.deleteLater()
+        self.guide = Guide(self)     # anew: it says whether Grok is available
+        self.guide.show()
+        self.guide.raise_()
+        self.guide.activateWindow()
+
+    def show_guide_once(self):
+        """The first time the app starts."""
+        settings = QSettings("lemirecut", "Karaoke Studio")
+        if not settings.value("guide_shown", False, type=bool):
+            settings.setValue("guide_shown", True)
+            self.show_guide()
+
+    # -- Grok's key --------------------------------------------------------
+    def _grok_notice(self):
+        self.notice = QFrame()
+        self.notice.setObjectName("banner")
+        row = QHBoxLayout(self.notice)
+        row.setContentsMargins(12, 8, 8, 8)
+        self.notice_label = QLabel()
+        self.notice_label.setWordWrap(True)
+        row.addWidget(self.notice_label, 1)
+        row.addWidget(button("Get a key", lambda: QDesktopServices.openUrl(
+            QUrl("https://console.x.ai"))))
+        row.addWidget(button("Check again", self.check_grok))
+        row.addWidget(button("Dismiss", self.notice.hide))
+        self.notice.hide()
+        return self.notice
+
+    def check_grok(self):
+        """Look for the xAI key; without one, turn Grok off and say so."""
+        key, why = grok_key()
+        ready, before = bool(key), self.grok_ready
+        self.grok_ready = ready
+        self.notice_label.setText(
+            f"Corrections by Grok are off: {why}. They are optional, but save time: "
+            "Grok fixes most misheard words before you review them. To turn them on, "
+            f"put an xAI API key in {os.path.join(ROOT, 'credentials.txt')}")
+        self.notice.setHidden(ready)
+        if ready != before:
+            self.review_tab.grok_changed(ready)
+            self.pipeline_tab.grok_changed(ready)
+            self.log.append_line("[grok] key found, corrections are on" if ready else
+                                 f"[grok] corrections are off: {why} (optional)")
+        if ready and before is False:
+            self.status.showMessage("Corrections by Grok are on", 8000)
+
+    def _tab_changed(self, _index):
+        """Leaving the Review tab with unsaved corrections: ask first."""
+        target, last = self.tabs.currentWidget(), self._last_tab
+        if last is self.review_tab and target is not last and last.dirty():
+            self._show_tab(last)     # stay there while asking
+            if last.settle() is None:
+                return
+            self._show_tab(target)
+        self._last_tab = target
+        self._sync_nav()
+
+    def _show_tab(self, tab):
+        self.tabs.blockSignals(True)
+        self.tabs.setCurrentWidget(tab)
+        self.tabs.blockSignals(False)
+        self._sync_nav()
+
+    def _sync_nav(self):
+        """Make the sidebar and the page title match the page shown."""
+        i = self.tabs.currentIndex()
+        self.nav.blockSignals(True)
+        self.nav.setCurrentRow(i)
+        self.nav.blockSignals(False)
+        self.title.setText(self.pages[i][1])
+        self.subtitle.setText(self.pages[i][2])
+
+    def theme_changed(self):
+        """Redraw what the stylesheet doesn't reach."""
+        for i, (_, name, _) in enumerate(self.pages):
+            self.nav.item(i).setIcon(theme.nav_icon(name.lower()))
+        self.review_tab.refresh_highlight()
+        self.subtitles_tab.theme_changed()
 
     # -- project bar -------------------------------------------------------
     def _project_bar(self):
-        box = QGroupBox("Project")
-        form = make_form(box)
+        """The project video; the files derived from it are a click away."""
+        box = QFrame()
+        box.setObjectName("project")
+        col = QVBoxLayout(box)
+        col.setContentsMargins(14, 10, 14, 10)
         self.video_edit = QLineEdit()
-        self.video_edit.setPlaceholderText("the video everything works on")
+        self.video_edit.setPlaceholderText("Choose a video, or record one")
         self.video_edit.textChanged.connect(self._video_changed)
-        vb = QPushButton("Browse…")
-        vb.clicked.connect(self._browse_video)
-        form.addRow("Video:", path_row(self.video_edit, vb))
+        files_btn = QPushButton("Files")
+        files_btn.setCheckable(True)
+        files_btn.setProperty("kind", "flat")
+        files_btn.setToolTip("Show the subtitle and word-timing files")
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Video"))
+        row.addWidget(self.video_edit, 1)
+        row.addWidget(button("Browse…", self._browse_video))
+        row.addWidget(files_btn)
+        col.addLayout(row)
 
+        files = QWidget()
+        form = make_form(files)
+        form.setContentsMargins(0, 4, 0, 0)
         self.ass_edit = QLineEdit()
         self.ass_edit.textEdited.connect(lambda: setattr(self, "_ass_auto", False))
-        ab = QPushButton("Browse…")
-        ab.clicked.connect(self._browse_ass)
-        form.addRow("Subtitles (.ass):", path_row(self.ass_edit, ab))
-
+        form.addRow("Subtitles (.ass)", path_row(
+            self.ass_edit, button("Browse…", self._browse_ass)))
         self.words_edit = QLineEdit()
         self.words_edit.textEdited.connect(lambda: setattr(self, "_words_auto", False))
-        wb = QPushButton("Browse…")
-        wb.clicked.connect(self._browse_words)
-        form.addRow("Word timings:", path_row(self.words_edit, wb))
+        form.addRow("Word timings", path_row(
+            self.words_edit, button("Browse…", self._browse_words)))
+        files.hide()
+        files_btn.toggled.connect(files.setVisible)
+        col.addWidget(files)
         return box
 
     def _video_changed(self, text):
@@ -1549,23 +2077,23 @@ class Studio(QMainWindow):
             self.words_edit.setText(swap_ext(text, ".words.json"))
 
     def _browse_video(self):
-        start = os.path.dirname(self.video()) if self.video() else HERE
+        start = os.path.dirname(self.video()) if self.video() else ROOT
         path, _ = QFileDialog.getOpenFileName(self, "Choose video", start, VIDEO_FILTER)
         if path:
             self.set_video(path)
 
     def _browse_ass(self):
-        start = self.ass() or HERE
+        start = self.ass() or ROOT
         path, _ = QFileDialog.getOpenFileName(self, "Choose subtitles", start, ASS_FILTER)
         if path:
             self.set_ass(path)
             self.subtitles_tab.load(path, quiet=True)
 
     def _browse_words(self):
-        start = self.words() or HERE
+        start = self.words() or ROOT
         path, _ = QFileDialog.getOpenFileName(self, "Choose word timings", start,
                                               JSON_FILTER)
-        if path:
+        if path and self.review_tab.settle() is not None:
             self._words_auto = False
             self.words_edit.setText(path)
             self.review_tab.load(path, quiet=True)
@@ -1580,10 +2108,14 @@ class Studio(QMainWindow):
         return self.words_edit.text().strip() or swap_ext(self.video(), ".words.json")
 
     def set_video(self, path):
+        if self.review_tab.settle() is None:
+            self.log.append_line(f"kept the current project — not switched to {path}")
+            return False
         self._ass_auto = self._words_auto = True
         self.video_edit.setText(path)
         self.subtitles_tab.load(self.ass(), quiet=True)
         self.review_tab.load(self.words(), quiet=True)
+        return True
 
     def set_ass(self, path):
         self._ass_auto = False
@@ -1642,10 +2174,14 @@ class Studio(QMainWindow):
             if m:
                 self.progress.setValue(min(int(m.group(1)), 100))
                 self.progress.show()
+        elif text.strip():
+            self.status.showMessage(text.strip())
 
     def _job_done(self, rc):
         self.progress.hide()
         self.progress.reset()
+        if rc and not self._stop_sent:
+            self.log_btn.setChecked(True)    # show what went wrong
         self.log.append_line(f"[exit {rc}]" if rc else "[done]")
         self._set_busy(False)
         self.status.showMessage("done" if rc == 0 else f"failed (exit {rc})", 8000)
@@ -1655,12 +2191,16 @@ class Studio(QMainWindow):
 
     def _set_busy(self, busy):
         self._stop_sent = False
-        self.stop_btn.setText("Stop (Ctrl-C)")
-        self.stop_btn.setEnabled(busy)
+        self.stop_btn.setText("Stop")
+        self.stop_btn.setVisible(busy)
         self.stop_sent.emit(False)
         self.busy_changed.emit(busy)
 
     def closeEvent(self, event):
+        # No time to rebuild when quitting; the next burn offers to.
+        if self.review_tab.settle(rebuild=False) is None:
+            event.ignore()
+            return
         if self.runner.running:
             answer = QMessageBox.question(
                 self, "Still running",
@@ -1672,6 +2212,79 @@ class Studio(QMainWindow):
         event.accept()
 
 
+class Guide(QDialog):
+    """How the app is meant to be used. Opens by itself the first time."""
+
+    STEPS = [
+        ("Record", "Pick a window or the entire screen, then press <b>Start recording</b>. "
+         "Already have a video? Choose it at the top of the window instead."),
+        ("Run the pipeline", "On the <b>Pipeline</b> page, press <b>Run pipeline</b>. It "
+         "turns your speech into timed words, which can take a while."),
+        ("Review", "The pipeline stops so you can fix misheard words. Then press "
+         "<b>Save and continue</b>."),
+        ("Watch the result", "The subtitles are burned into a copy of the video, which "
+         "opens when it is ready. Your original is not changed."),
+    ]
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.setWindowTitle("How to Use Karaoke Studio")
+        self.setFixedWidth(580)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 24, 28, 22)
+        layout.setSpacing(14)
+
+        title = QLabel("From recording to subtitled video")
+        title.setProperty("role", "title")
+        layout.addWidget(title)
+        layout.addWidget(self._text("Karaoke Studio records your screen and your voice, "
+                                    "then adds subtitles that light up word by word."))
+        for n, (name, text) in enumerate(self.STEPS, 1):
+            self._row(layout, n, name, text)
+
+        box = QGroupBox("Good to know")
+        notes = QVBoxLayout(box)
+        notes.setContentsMargins(12, 10, 12, 10)
+        notes.setSpacing(10)
+        notes.addWidget(self._text(
+            "<b>Grok is on.</b> It corrects the transcript before you review it. The "
+            "transcript is sent to xAI." if app.grok_ready else
+            "<b>Grok is off.</b> With an xAI key in <b>credentials.txt</b>, it corrects "
+            "the transcript before you review it. This is optional, but saves time."))
+        notes.addWidget(self._text(
+            "<b>The other pages are optional.</b> Transcribe sets how the subtitles look, "
+            "Subtitles edits them one by one, and Burn sets the quality and the trimming."))
+        notes.addWidget(self._text(
+            "<b>macOS will ask for permission</b> to record the screen, the microphone "
+            "and the camera the first time."))
+        layout.addWidget(box)
+
+        foot = QHBoxLayout()
+        foot.addWidget(hint("This window is in the Help menu."), 1)
+        done = button("Got it", self.close, "primary")
+        done.setDefault(True)
+        foot.addWidget(done)
+        layout.addLayout(foot)
+
+    @staticmethod
+    def _text(text):
+        label = QLabel(text)
+        label.setWordWrap(True)
+        return label
+
+    def _row(self, layout, n, name, text):
+        badge = QLabel(str(n))
+        badge.setFixedSize(24, 24)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setProperty("role", "badge")
+        badge.setProperty("state", "now")
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        row.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
+        row.addWidget(self._text(f"<b>{name}</b><br>{text}"), 1)
+        layout.addLayout(row)
+
+
 def main():
     app = QApplication(sys.argv)
     def excepthook(kind, value, tb):  # show slot errors in the log, not just stderr
@@ -1680,10 +2293,19 @@ def main():
         for w in app.topLevelWidgets():
             if isinstance(w, Studio):
                 w.log.append_line(text.rstrip())
+                w.log_btn.setChecked(True)
     sys.excepthook = excepthook
     app.setApplicationName("Karaoke Studio")
+    app.setWindowIcon(QIcon(os.path.join(ROOT, "app", "icon.png")))
+    theme.apply_theme(app)
     win = Studio()
+
+    def follow_system(_scheme):
+        theme.apply_theme(app)
+        win.theme_changed()
+    app.styleHints().colorSchemeChanged.connect(follow_system)
     win.show()
+    win.show_guide_once()
     win.raise_()
     win.activateWindow()
     if sys.platform == "darwin":

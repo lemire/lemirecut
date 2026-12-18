@@ -14,16 +14,16 @@
 # terminal). Skip only the Grok pass with --no-grok. Extra flags go to step 1.
 #
 # Usage:
-#   ./karaoke.sh myclip.mov
-#   ./karaoke.sh myclip.mov --model large-v3 --preset cyan   # extra args go to step 1
-#   ./karaoke.sh myclip.mov --no-review                      # don't stop to edit
-#   ./karaoke.sh myclip.mov --no-grok                        # GUI only, no Grok
+#   scripts/karaoke.sh myclip.mov
+#   scripts/karaoke.sh myclip.mov --model medium --preset cyan   # extra args go to step 1
+#   scripts/karaoke.sh myclip.mov --no-review                      # don't stop to edit
+#   scripts/karaoke.sh myclip.mov --no-grok                        # GUI only, no Grok
 #
 set -euo pipefail
 
 if [[ $# -lt 1 || "$1" == "-h" || "$1" == "--help" ]]; then
     echo "usage: $0 <video> [--no-review] [--no-grok] [extra generate_subs.py flags...]"
-    echo "example: $0 clip.mov --model large-v3 --preset cyan"
+    echo "example: $0 clip.mov --model medium --preset cyan"
     echo "If credentials.txt (xAI API key) is present, Grok 4.6 corrects the"
     echo "automated transcript before the review GUI opens."
     exit 1
@@ -61,7 +61,7 @@ uv run "$here/generate_subs.py" "$video" ${gen_args[@]+"${gen_args[@]}"}
 
 if [[ "$review" == "1" ]]; then
     grok_on=0
-    if [[ -f "$here/credentials.txt" || -f credentials.txt ]]; then
+    if [[ -f "$here/../credentials.txt" || -f "$here/credentials.txt" || -f credentials.txt ]]; then
         grok_on=1
         for a in "${review_args[@]+"${review_args[@]}"}"; do
             [[ "$a" == "--no-grok" ]] && grok_on=0

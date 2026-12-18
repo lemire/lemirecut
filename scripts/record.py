@@ -7,7 +7,6 @@
 # ]
 # ///
 import json
-import math
 import os
 import re
 import signal
@@ -35,12 +34,10 @@ from Foundation import NSURL, NSRunLoop, NSDate
 import AVFoundation
 import ffmpeg
 
+import zoomfx
+
 OUTPUT = "window_recording.mp4"
 DEFAULT_SIZE = (1280, 720)  # window size in points -> 2560x1440 pixels on Retina
-ZOOM = 2.0            # zoom level while the mouse moves (--no-zoom to disable)
-ZOOM_HOLD = 1.2       # seconds of mouse stillness before zooming back out
-ZOOM_TAU = 0.30       # zoom in/out easing time constant
-FOLLOW_TAU = 0.15     # camera-follow easing time constant
 FPS = 30
 
 SYSTEM_OWNERS = {
@@ -145,64 +142,12 @@ def first_start_time(log_path):
         m = re.search(r"start: (\d+\.\d+)", f.read())
     return float(m.group(1)) if m else None
 
-def write_zoom_cmds(path, samples, t0, rw, rh, scale):
-    """Turn mouse samples into sendcmd instructions animating a crop that
-    zooms toward the cursor while it moves and eases back out when idle.
-
-    samples: [(monotonic_t, global_x_pts, global_y_pts)]; t0: capture start
-    on the same clock; rw/rh: recorded region size in px; the region origin
-    is subtracted by the caller.
-    """
-    pts = [(t - t0, gx, gy) for t, gx, gy in samples if t >= t0]
-    if len(pts) < 2:
-        return False
-    # Times at which the mouse actually moved (> 2 points).
-    move_t = [t2 for (t1, x1, y1), (t2, x2, y2) in zip(pts, pts[1:])
-              if abs(x2 - x1) + abs(y2 - y1) > 2]
-    z, cx, cy = 1.0, rw / 2, rh / 2
-    last_move = -1e9
-    si = mi = 0
-    dt = 1.0 / FPS
-    ease_z = 1 - math.exp(-dt / ZOOM_TAU)
-    ease_c = 1 - math.exp(-dt / FOLLOW_TAU)
-    prev = None
-    lines = []
-    for n in range(int(pts[-1][0] * FPS)):
-        t = n * dt
-        while si < len(pts) - 1 and pts[si + 1][0] <= t:
-            si += 1
-        while mi < len(move_t) and move_t[mi] <= t:
-            last_move = move_t[mi]
-            mi += 1
-        mx = min(max(pts[si][1] * scale, 0), rw)
-        my = min(max(pts[si][2] * scale, 0), rh)
-        target = ZOOM if t - last_move < ZOOM_HOLD else 1.0
-        z += (target - z) * ease_z
-        cx += (mx - cx) * ease_c
-        cy += (my - cy) * ease_c
-        cw = int(rw / z) & ~1
-        ch = int(rh / z) & ~1
-        cur_x = int(min(max(cx - cw / 2, 0), rw - cw)) & ~1
-        cur_y = int(min(max(cy - ch / 2, 0), rh - ch)) & ~1
-        if (cw, ch, cur_x, cur_y) == prev:
-            continue
-        prev = (cw, ch, cur_x, cur_y)
-        # w/h as numbers, x/y as clamped expressions: sendcmd applies the
-        # four sub-commands one at a time and crop validates after each, so
-        # bare numbers can transiently exceed the frame and get rejected.
-        lines.append(f"{t:.4f} crop w {cw}, crop h {ch}, "
-                     f"crop x 'min({cur_x},in_w-out_w)', "
-                     f"crop y 'min({cur_y},in_h-out_h)';")
-    if not lines:
-        return False
-    with open(path, "w") as f:
-        f.write("\n".join(lines))
-    return True
-
 # ---------------------------------------------------------------- pick window
 search = None
 target_size = DEFAULT_SIZE
 zoom_enabled = True
+zoom = None               # None: the style's default level
+zoom_style = zoomfx.DEFAULT_STYLE
 window_id = None
 whole_screen = False
 list_json = False
@@ -213,6 +158,16 @@ while i < len(argv):
     m = re.fullmatch(r"(\d+)x(\d+)", arg)
     if arg == "--no-zoom":
         zoom_enabled = False
+    elif arg == "--zoom":
+        i += 1
+        zoom = zoomfx.parse_zoom(argv[i] if i < len(argv) else "")
+    elif arg.startswith("--zoom="):
+        zoom = zoomfx.parse_zoom(arg.split("=", 1)[1])
+    elif arg == "--zoom-style":
+        i += 1
+        zoom_style = zoomfx.parse_style(argv[i] if i < len(argv) else "")
+    elif arg.startswith("--zoom-style="):
+        zoom_style = zoomfx.parse_style(arg.split("=", 1)[1])
     elif arg == "--keep-size":
         target_size = None        # record the window as it is, no resize
     elif arg == "--screen":
@@ -465,21 +420,17 @@ def fmt_time(seconds):
 # ----------------------------------------------------------------- composite
 t_screen = first_start_time(screen_log)
 
-zoom_file = ".zoom_cmds.txt"
-have_zoom = False
-if zoom_enabled and t_screen:
+add_zoom = None
+if zoom_enabled:
     # Zoom works in region-relative coordinates: shift the global mouse
     # positions by the recorded region's origin (in points).
     rel = [(t, gx - x / scale, gy - y / scale) for t, gx, gy in mouse_samples]
-    have_zoom = write_zoom_cmds(zoom_file, rel, t_screen, w, h, scale)
+    add_zoom = zoomfx.prepare(rel, t_screen, w, h, scale, zoom, zoom_style)
+have_zoom = add_zoom is not None
 
 def with_zoom(video):
-    """2x zoom following the mouse, driven by the sendcmd script."""
-    if not have_zoom:
-        return video
-    return (video.filter("sendcmd", f=zoom_file)
-                 .filter("crop")
-                 .filter("scale", w, h))
+    """Zoom following the mouse (see zoomfx.py)."""
+    return add_zoom(video) if have_zoom else video
 
 # The mic starts before the screen, so t_mic - t_screen is negative and
 # itsoffset trims the head of the audio to line it up. Both clocks are
@@ -554,7 +505,8 @@ else:
         screen_only("webcam composite failed — screen only")
 
 # Keep the camera log around when the webcam failed, for diagnosis.
-cleanup = ([screen_file, cam_file, mic_file, screen_log, zoom_file]
+cleanup = ([screen_file, cam_file, mic_file, screen_log]
+           + zoomfx.TEMP_FILES
            + ([cam_log] if have_cam else []))
 for f in cleanup:
     if os.path.exists(f):

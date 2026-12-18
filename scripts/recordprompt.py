@@ -26,15 +26,16 @@ Hotkeys (polled from the HID keyboard state — work while any app has focus):
   Ctrl+Shift+C                  stop recording (same as Ctrl-C)
 
 Usage:
-  uv run recordprompt.py --script talk.txt
-  uv run recordprompt.py --script talk.txt safari
-  uv run recordprompt.py --script talk.txt 1280x720 --no-zoom
-  uv run recordprompt.py --script talk.txt --keep-size   # don't resize the window
-  uv run recordprompt.py --script talk.txt --screen  # the entire screen
-  uv run recordprompt.py --script talk.txt --lines   # one line per advance
+  uv run scripts/recordprompt.py --script talk.txt
+  uv run scripts/recordprompt.py --script talk.txt safari
+  uv run scripts/recordprompt.py --script talk.txt 1280x720 --no-zoom
+  uv run scripts/recordprompt.py --script talk.txt --zoom 2.5    # default 2
+  uv run scripts/recordprompt.py --script talk.txt --zoom-style full  # zoom the whole picture
+  uv run scripts/recordprompt.py --script talk.txt --keep-size   # don't resize the window
+  uv run scripts/recordprompt.py --script talk.txt --screen  # the entire screen
+  uv run scripts/recordprompt.py --script talk.txt --lines   # one line per advance
 """
 import json
-import math
 import os
 import re
 import signal
@@ -87,12 +88,10 @@ import AVFoundation
 import ScreenCaptureKit as SCK
 import ffmpeg
 
+import zoomfx
+
 OUTPUT = "window_recording.mp4"
 DEFAULT_SIZE = (1280, 720)
-ZOOM = 2.0
-ZOOM_HOLD = 1.2
-ZOOM_TAU = 0.30
-FOLLOW_TAU = 0.15
 FPS = 30
 PROMPTER_FRACTION = 0.30  # top 30% of the window
 PROMPTER_ALPHA = 0.42     # dark scrim so text stays readable
@@ -255,52 +254,6 @@ def first_start_time(log_path):
     with open(log_path, errors="replace") as f:
         m = re.search(r"start: (\d+\.\d+)", f.read())
     return float(m.group(1)) if m else None
-
-
-def write_zoom_cmds(path, samples, t0, rw, rh, scale):
-    """Turn mouse samples into sendcmd instructions animating a crop that
-    zooms toward the cursor while it moves and eases back out when idle."""
-    pts = [(t - t0, gx, gy) for t, gx, gy in samples if t >= t0]
-    if len(pts) < 2:
-        return False
-    move_t = [t2 for (t1, x1, y1), (t2, x2, y2) in zip(pts, pts[1:])
-              if abs(x2 - x1) + abs(y2 - y1) > 2]
-    z, cx, cy = 1.0, rw / 2, rh / 2
-    last_move = -1e9
-    si = mi = 0
-    dt = 1.0 / FPS
-    ease_z = 1 - math.exp(-dt / ZOOM_TAU)
-    ease_c = 1 - math.exp(-dt / FOLLOW_TAU)
-    prev = None
-    lines = []
-    for n in range(int(pts[-1][0] * FPS)):
-        t = n * dt
-        while si < len(pts) - 1 and pts[si + 1][0] <= t:
-            si += 1
-        while mi < len(move_t) and move_t[mi] <= t:
-            last_move = move_t[mi]
-            mi += 1
-        mx = min(max(pts[si][1] * scale, 0), rw)
-        my = min(max(pts[si][2] * scale, 0), rh)
-        target = ZOOM if t - last_move < ZOOM_HOLD else 1.0
-        z += (target - z) * ease_z
-        cx += (mx - cx) * ease_c
-        cy += (my - cy) * ease_c
-        cw = int(rw / z) & ~1
-        ch = int(rh / z) & ~1
-        cur_x = int(min(max(cx - cw / 2, 0), rw - cw)) & ~1
-        cur_y = int(min(max(cy - ch / 2, 0), rh - ch)) & ~1
-        if (cw, ch, cur_x, cur_y) == prev:
-            continue
-        prev = (cw, ch, cur_x, cur_y)
-        lines.append(f"{t:.4f} crop w {cw}, crop h {ch}, "
-                     f"crop x 'min({cur_x},in_w-out_w)', "
-                     f"crop y 'min({cur_y},in_h-out_h)';")
-    if not lines:
-        return False
-    with open(path, "w") as f:
-        f.write("\n".join(lines))
-    return True
 
 
 def load_chunks(path, by_line=False):
@@ -627,6 +580,8 @@ def parse_args(argv):
     search = None
     target_size = DEFAULT_SIZE
     zoom_enabled = True
+    zoom = None               # None: the style's default level
+    zoom_style = zoomfx.DEFAULT_STYLE
     by_line = False
     window_id = None
     whole_screen = False
@@ -646,6 +601,16 @@ def parse_args(argv):
             script_path = arg.split("=", 1)[1]
         elif arg == "--no-zoom":
             zoom_enabled = False
+        elif arg == "--zoom":
+            i += 1
+            zoom = zoomfx.parse_zoom(argv[i] if i < len(argv) else "")
+        elif arg.startswith("--zoom="):
+            zoom = zoomfx.parse_zoom(arg.split("=", 1)[1])
+        elif arg == "--zoom-style":
+            i += 1
+            zoom_style = zoomfx.parse_style(argv[i] if i < len(argv) else "")
+        elif arg.startswith("--zoom-style="):
+            zoom_style = zoomfx.parse_style(arg.split("=", 1)[1])
         elif arg == "--keep-size":
             target_size = None        # record the window as it is, no resize
         elif arg == "--screen":
@@ -678,16 +643,16 @@ def parse_args(argv):
         sys.exit("Missing --script PATH\n\n" + __doc__.strip())
     if not os.path.isfile(script_path):
         sys.exit(f"Script not found: {script_path}")
-    return (script_path, search, target_size, zoom_enabled, by_line,
-            window_id, whole_screen, output)
+    return (script_path, search, target_size, zoom_enabled, zoom, zoom_style,
+            by_line, window_id, whole_screen, output)
 
 
 # =================================================================== main
 ns_app = NSApplication.sharedApplication()
 ns_app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
 
-(script_path, search, target_size, zoom_enabled, by_line,
- window_id, whole_screen, OUTPUT) = parse_args(sys.argv[1:])
+(script_path, search, target_size, zoom_enabled, zoom, zoom_style,
+ by_line, window_id, whole_screen, OUTPUT) = parse_args(sys.argv[1:])
 chunks = load_chunks(script_path, by_line=by_line)
 print(f"Script: {script_path}  ({len(chunks)} chunk{'s' if len(chunks) != 1 else ''})",
       flush=True)
@@ -971,21 +936,18 @@ def fmt_time(seconds):
 # Mouse positions are global points; convert to window-local points using the
 # window origin at sample time is ideal, but the origin at start is close enough
 # (same approach as record.py).
-zoom_file = ".zoom_cmds.txt"
-have_zoom = False
-# Use the Quartz origin in points; scale applied inside write_zoom_cmds.
+add_zoom = None
+# Use the Quartz origin in points; scale is applied inside zoomfx.
 origin_x, origin_y = qx, qy
-if zoom_enabled and t_screen:
+if zoom_enabled:
     rel = [(t, gx - origin_x, gy - origin_y) for t, gx, gy in mouse_samples]
-    have_zoom = write_zoom_cmds(zoom_file, rel, t_screen, rw, rh, sck_scale)
+    add_zoom = zoomfx.prepare(rel, t_screen, rw, rh, sck_scale, zoom, zoom_style)
+have_zoom = add_zoom is not None
 
 
 def with_zoom(video):
-    if not have_zoom:
-        return video
-    return (video.filter("sendcmd", f=zoom_file)
-                 .filter("crop")
-                 .filter("scale", rw, rh))
+    """Zoom following the mouse (see zoomfx.py)."""
+    return add_zoom(video) if have_zoom else video
 
 
 have_mic = os.path.exists(mic_file) and os.path.getsize(mic_file) > 0
@@ -1057,7 +1019,7 @@ else:
         have_cam = False
         screen_only("webcam composite failed — screen only")
 
-cleanup = [screen_file, cam_file, mic_file, zoom_file] + ([cam_log] if have_cam else [])
+cleanup = [screen_file, cam_file, mic_file] + zoomfx.TEMP_FILES + ([cam_log] if have_cam else [])
 for f in cleanup:
     if os.path.exists(f):
         os.remove(f)

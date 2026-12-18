@@ -17,9 +17,9 @@ Highlight modes:
   sweep             classic karaoke: words fill with color progressively (\\k).
 
 Usage (uv resolves the deps automatically the first time):
-    uv run generate_subs.py IMG_20612.mov
-    uv run generate_subs.py IMG_20612.mov --model large-v3 --lang en
-    uv run generate_subs.py IMG_20612.mov --mode sweep --preset cyan
+    uv run scripts/generate_subs.py IMG_20612.mov
+    uv run scripts/generate_subs.py IMG_20612.mov --model medium --lang en
+    uv run scripts/generate_subs.py IMG_20612.mov --mode sweep --preset cyan
 
 Then review/edit the .ass in any editor and burn it with burn_subs.py.
 """
@@ -191,8 +191,8 @@ def main():
                         "instead of transcribing — used after transcript review")
     p.add_argument("--mode", default="word", choices=["word", "sweep"],
                    help="highlight style (default: word = one word at a time)")
-    p.add_argument("--model", default="medium",
-                   help="whisper model: tiny|base|small|medium|large-v3 (default: medium)")
+    p.add_argument("--model", default="large-v3",
+                   help="whisper model: tiny|base|small|medium|large-v3 (default: large-v3)")
     p.add_argument("--lang", default=None, help="language code e.g. fr, en (default: auto)")
     p.add_argument("--device", default="cpu", help="cpu | cuda | mps (default: cpu)")
     p.add_argument("--vad", nargs="?", const="auditok", default=False,
@@ -239,7 +239,7 @@ def main():
     print(f"\n✓ wrote {out}  ({len(subs)} events)")
     if not args.from_words:
         print(f"  words: {words_path}")
-    print(f"  then:  uv run burn_subs.py {args.video} {out}")
+    print(f"  then:  uv run scripts/burn_subs.py {args.video} {out}")
 
 
 if __name__ == "__main__":

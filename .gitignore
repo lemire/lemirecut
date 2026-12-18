@@ -3,8 +3,11 @@
 __pycache__/
 *.pyc
 
-# xAI API key used by review_subs.py (Grok 4.6 transcript correction)
+# xAI API key used for the Grok 4.6 transcript correction
 credentials.txt
+
+# Private notes for coding agents
+AGENT.md
 
 # Large media (inputs & rendered outputs) — regenerable, not for git
 *.mov

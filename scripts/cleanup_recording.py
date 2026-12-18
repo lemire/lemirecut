@@ -3,8 +3,8 @@ and reduce steady background hum in the audio.  Writes a new file; the
 input is never modified.
 
 Usage:
-  python3 cleanup_recording.py window_recording.mp4
-  python3 cleanup_recording.py in.mp4 -o out.mp4 --top 200 --nr 25 --nf -35
+  python3 scripts/cleanup_recording.py window_recording.mp4
+  python3 scripts/cleanup_recording.py in.mp4 -o out.mp4 --top 200 --nr 25 --nf -35
 """
 import argparse
 import os

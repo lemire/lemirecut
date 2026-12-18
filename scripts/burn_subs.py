@@ -11,10 +11,10 @@ word and ends at the last word (read from the .ass timings). Disable with
 --no-trim; adjust the breathing room with --pad.
 
 Usage:
-    uv run burn_subs.py IMG_20612.mov IMG_20612.ass
-    uv run burn_subs.py IMG_20612.mov IMG_20612.ass -o final.mp4 --crf 20
-    uv run burn_subs.py IMG_20612.mov IMG_20612.ass --no-trim
-    uv run burn_subs.py IMG_20612.mov IMG_20612.ass --pad 0.3
+    uv run scripts/burn_subs.py IMG_20612.mov IMG_20612.ass
+    uv run scripts/burn_subs.py IMG_20612.mov IMG_20612.ass -o final.mp4 --crf 20
+    uv run scripts/burn_subs.py IMG_20612.mov IMG_20612.ass --no-trim
+    uv run scripts/burn_subs.py IMG_20612.mov IMG_20612.ass --pad 0.3
 
 The .ass styling (fonts, colors, karaoke sweep) is rendered by libass, so what
 you see matches the .ass file exactly.

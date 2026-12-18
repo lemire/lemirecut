@@ -17,8 +17,8 @@ to word under the one being spoken.
 Word positions are measured with the same font file libass renders, so the
 pill lands on the word. Burn with the bundled fonts:
 
-    uv run pcq_lowerthird.py marie.words.json marie.mov -o marie_pcq.ass
-    uv run burn_subs.py marie.mov marie_pcq.ass --fonts-dir fonts
+    uv run scripts/pcq_lowerthird.py marie.words.json marie.mov -o marie_pcq.ass
+    uv run scripts/burn_subs.py marie.mov marie_pcq.ass --fonts-dir fonts
 """
 
 import argparse
@@ -107,7 +107,7 @@ def main():
     p.add_argument("words", help="reviewed <video>.words.json")
     p.add_argument("video", help="the video (for its resolution)")
     p.add_argument("-o", "--output", required=True)
-    p.add_argument("--font", default=os.path.join(HERE, "fonts", "Poppins-Bold.ttf"))
+    p.add_argument("--font", default=os.path.join(os.path.dirname(HERE), "fonts", "Poppins-Bold.ttf"))
     p.add_argument("--fontsize", type=float, default=None,
                    help="ASS font size (default: 6.25%% of the height)")
     p.add_argument("--max-gap", type=float, default=0.7,
@@ -258,7 +258,7 @@ def main():
     print(f"✓ wrote {args.output}: {len(lines)} lines, "
           f"{'plain, highlight #' + args.plain if plain else f'panel 0–{duration:.2f}s'}, "
           f"font {family} {size}, {W}×{H}")
-    print(f"  burn: uv run burn_subs.py {args.video} {args.output} --fonts-dir fonts")
+    print(f"  burn: uv run scripts/burn_subs.py {args.video} {args.output} --fonts-dir fonts")
 
 
 def _shift(drawing, dx, dy):
