@@ -191,8 +191,9 @@ def main():
                         "instead of transcribing — used after transcript review")
     p.add_argument("--mode", default="word", choices=["word", "sweep"],
                    help="highlight style (default: word = one word at a time)")
-    p.add_argument("--model", default="large-v3",
-                   help="whisper model: tiny|base|small|medium|large-v3 (default: large-v3)")
+    p.add_argument("--model", default="turbo",
+                   help="whisper model: tiny|base|small|medium|large-v3|turbo "
+                        "(default: turbo)")
     p.add_argument("--lang", default=None, help="language code e.g. fr, en (default: auto)")
     p.add_argument("--device", default="cpu", help="cpu | cuda | mps (default: cpu)")
     p.add_argument("--vad", nargs="?", const="auditok", default=False,

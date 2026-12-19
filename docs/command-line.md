@@ -195,7 +195,7 @@ first  for  you  know  for  war  we  wanted
 | Flag | Default | Notes |
 |------|---------|-------|
 | `--mode` | `word` | `word` (one at a time) or `sweep` (progressive fill) |
-| `--model` | `large-v3` | `tiny · base · small · medium · large-v3` — bigger = more accurate, slower |
+| `--model` | `turbo` | `tiny · base · small · medium · large-v3 · turbo` — turbo matches large-v3 on English and is much faster |
 | `--lang` | auto | force e.g. `en`, `fr` to skip detection |
 | `--preset` | `yellow` | highlight color: `yellow · cyan · green · pink · orange` |
 | `--font` | `Helvetica Neue` | any installed font |
