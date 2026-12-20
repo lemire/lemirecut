@@ -614,8 +614,7 @@ class TranscribeTab(Tab):
         wf.addRow("Voice activity", self.vad)
         wf.addRow("", hint("Voice activity detection helps when timings smear around "
                            "long pauses or the last words are missing."))
-        self.beam = QCheckBox("Beam search (slower; without it, long videos can lose words)")
-        self.beam.setChecked(True)
+        self.beam = QCheckBox("Beam search (much slower, rarely better)")
         wf.addRow("", self.beam)
         layout.addWidget(whisper)
 

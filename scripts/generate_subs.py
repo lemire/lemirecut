@@ -144,15 +144,16 @@ def transcribe_words(args):
     print(f"[2/3] transcribing {args.video} (this can take a while) ...", flush=True)
     audio = whisper.load_audio(args.video)
     # Greedy decoding lets whisper-timestamped time the words as it transcribes.
-    # Beam search forces a second, silent pass over every segment, but greedy
-    # decoding got stuck repeating "so, so, so" on a 28-minute recording and lost
-    # more than half of the words.
+    # Beam search forces a second, silent pass over every segment.
     beam_size = args.beam_size if args.beam_size > 1 else None
     if beam_size:
         print("      beam search: word timing is a second pass after the progress "
               "bar, as long again and silent", flush=True)
     result = whisper.transcribe(model, audio, language=args.lang, vad=args.vad,
-                                beam_size=beam_size, verbose=False)
+                                beam_size=beam_size, verbose=False,
+                                # Fed its own previous text, Whisper can repeat one
+                                # sentence for minutes, with or without beam search.
+                                condition_on_previous_text=False)
     print(f"      language: {result.get('language', args.lang)}", flush=True)
 
     # Whisper hallucinates broadcast boilerplate in trailing silence/noise
@@ -211,9 +212,9 @@ def main():
                         "(default: turbo)")
     p.add_argument("--lang", default=None, help="language code e.g. fr, en (default: auto)")
     p.add_argument("--device", default="cpu", help="cpu | cuda | mps (default: cpu)")
-    p.add_argument("--beam-size", type=int, default=5, metavar="N",
-                   help="beam search with N candidates (default: 5); 1 = greedy, much "
-                        "faster but can loop on one word and lose long stretches")
+    p.add_argument("--beam-size", type=int, default=1, metavar="N",
+                   help="beam search with N candidates, e.g. 5: much slower, rarely "
+                        "better (default: 1 = greedy)")
     p.add_argument("--vad", nargs="?", const="auditok", default=False,
                    choices=["auditok", "silero"],
                    help="segment on detected speech: fixes smeared timings "
