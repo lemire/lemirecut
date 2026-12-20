@@ -613,6 +613,8 @@ class TranscribeTab(Tab):
         wf.addRow("Voice activity", self.vad)
         wf.addRow("", hint("Voice activity detection helps when timings smear around "
                            "long pauses or the last words are missing."))
+        self.beam = QCheckBox("Beam search (much slower, maybe slightly more accurate)")
+        wf.addRow("", self.beam)
         layout.addWidget(whisper)
 
         style = QGroupBox("Karaoke style")
@@ -697,6 +699,8 @@ class TranscribeTab(Tab):
                 argv += ["--lang", lang]
             if self.vad.currentText() != "off":
                 argv += ["--vad", self.vad.currentText()]
+            if self.beam.isChecked():
+                argv += ["--beam-size", "5"]
         argv += [
             "--mode", self.mode.currentText(),
             "--preset", self.preset.currentText(),

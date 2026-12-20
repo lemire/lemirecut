@@ -200,6 +200,7 @@ first  for  you  know  for  war  we  wanted
 | `--preset` | `yellow` | highlight color: `yellow · cyan · green · pink · orange` |
 | `--font` | `Helvetica Neue` | any installed font |
 | `--fontsize` | `64` | at 1080p |
+| `--beam-size` | `1` | `1` is greedy decoding; `5` is beam search, maybe slightly more accurate but much slower (word timing becomes a second pass) |
 | `--vad` | off | segment on detected speech (`--vad` = auditok, `--vad silero`); known hallucinations ("Sous-titrage…", "subtitles by…") are always dropped |
 | `--max-chars` | `38` | line length before wrapping |
 | `--max-words` | `9` | words per line cap |
