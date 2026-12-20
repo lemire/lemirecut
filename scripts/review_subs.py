@@ -27,12 +27,13 @@ Usage:
 Editing rules:
   - Fix the words; keep one subtitle line per line.
   - A line whose word count you keep the same stays perfectly in sync.
-  - Change a line's word count and only THAT line's timings are re-spread
-    evenly (the rest stay exact).
+  - Change a line's word count, or the lines themselves, and only the words
+    you changed get approximate timings (the rest stay exact).
   - Lines starting with '#' and blank lines are ignored.
 """
 
 import argparse
+import difflib
 import json
 import os
 import re
@@ -55,8 +56,8 @@ HEADER = """\
 # ── rules ──────────────────────────────────────────────────────────────
 #   * Keep ONE subtitle line per line of text.
 #   * Correct words freely. If a line keeps the same number of words, its
-#     karaoke timing stays exact; if the count changes, only that line's
-#     timing is re-spread evenly.
+#     karaoke timing stays exact; if the count changes, only the
+#     changed words get approximate timings.
 #   * Lines starting with '#' and blank lines are ignored.
 #   * Save and close the editor to continue; leave it unchanged to keep the
 #     transcript as-is.
@@ -110,29 +111,68 @@ def _respread(tokens, start, end):
     return out
 
 
+def _key(token):
+    """What two spellings of a word must share to be the same word."""
+    return re.sub(r"\W", "", token).casefold() or token
+
+
+def _align(words, tokens):
+    """Give `tokens` the timings of `words` by matching the words themselves.
+
+    A word found in both keeps its exact timing. Replaced words share the time
+    of the ones they replace, and added words share their neighbor's, so an
+    edit never moves the words around it.
+    """
+    if not words or not tokens:
+        return []
+    out = []
+    ops = difflib.SequenceMatcher(None, [_key(w["text"]) for w in words],
+                                  [_key(t) for t in tokens],
+                                  autojunk=False).get_opcodes()
+    pending = []                     # words added before the first timed one
+    for _, i1, i2, j1, j2 in ops:
+        old, new = words[i1:i2], pending + tokens[j1:j2]
+        if not new:
+            continue                 # these words were removed
+        if not old:
+            if not out:
+                pending = new
+                continue
+            last = out.pop()
+            out += _respread([last["text"]] + new, last["start"], last["end"])
+        elif len(old) == len(new):
+            out += [{"text": t, "start": w["start"], "end": w["end"]}
+                    for t, w in zip(new, old)]
+        elif pending:
+            n = len(pending) + 1     # squeeze them into the first timed word
+            out += _respread(new[:n], old[0]["start"], old[0]["end"])
+            out += _align(old[1:], new[n:])
+        else:
+            out += _respread(new, old[0]["start"], old[-1]["end"])
+        pending = []
+    return out
+
+
 def remap(groups, edited_lines):
     """Map edited text back onto timings.
 
-    If the number of lines matches, align line-by-line: a line with an unchanged
-    word count keeps every original timing; a changed line re-spreads its own
-    span. If the line count itself changed, fall back to a whole-transcript
-    re-spread so nothing is dropped.
+    If the number of lines matches, go line by line: a line with an unchanged
+    word count keeps every original timing. Otherwise (Grok sometimes merges or
+    splits lines) match the words over the whole transcript.
     """
-    orig = [w for g in groups for w in g]
-    if len(edited_lines) == len(groups):
-        new_words = []
-        for g, line in zip(groups, edited_lines):
-            toks = line.split()
-            if len(toks) == len(g):
-                for tok, w in zip(toks, g):
-                    new_words.append({"text": tok, "start": w["start"],
-                                      "end": w["end"]})
-            elif toks:
-                new_words.extend(_respread(toks, g[0]["start"], g[-1]["end"]))
-        return new_words, "line-by-line"
-    # Line count changed — spread all tokens across the full spoken range.
-    toks = [t for line in edited_lines for t in line.split()]
-    return _respread(toks, orig[0]["start"], orig[-1]["end"]), "re-spread (whole)"
+    if len(edited_lines) != len(groups):
+        return (_align([w for g in groups for w in g],
+                       [t for line in edited_lines for t in line.split()]),
+                "word-by-word: the number of lines changed")
+    new_words = []
+    for g, line in zip(groups, edited_lines):
+        toks = line.split()
+        if len(toks) == len(g):
+            new_words += [{"text": t, "start": w["start"], "end": w["end"]}
+                          for t, w in zip(toks, g)]
+        else:
+            new_words += _align(g, toks)
+    return new_words, "line-by-line"
 
 
 def parse_edited_text(raw):
@@ -249,7 +289,7 @@ def grok_correct(lines, api_key):
     extra = abs(len(parsed) - n)
     if extra:
         note = (f"Grok returned {len(parsed)} lines (expected {n}); "
-                f"review the line breaks before saving")
+                f"the timings are matched word by word")
     elif n_changed:
         note = f"Grok 4.6 corrected {n_changed} of {n} lines — review, then save"
     else:

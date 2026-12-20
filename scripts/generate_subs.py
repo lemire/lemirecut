@@ -25,6 +25,7 @@ Then review/edit the .ass in any editor and burn it with burn_subs.py.
 """
 
 import argparse
+import itertools
 import json
 import os
 import re
@@ -143,7 +144,9 @@ def transcribe_words(args):
     print(f"[2/3] transcribing {args.video} (this can take a while) ...", flush=True)
     audio = whisper.load_audio(args.video)
     # Greedy decoding lets whisper-timestamped time the words as it transcribes.
-    # Beam search forces a second, silent pass over every segment.
+    # Beam search forces a second, silent pass over every segment, but greedy
+    # decoding got stuck repeating "so, so, so" on a 28-minute recording and lost
+    # more than half of the words.
     beam_size = args.beam_size if args.beam_size > 1 else None
     if beam_size:
         print("      beam search: word timing is a second pass after the progress "
@@ -160,6 +163,12 @@ def transcribe_words(args):
         r"merci d'avoir regard|thanks for watching")
     segments = [s for s in result["segments"]
                 if not HALLUCINATIONS.search(s.get("text", ""))]
+    # It also loops on them ("Thank you." 26 times): keep one of such a run.
+    kept = []
+    for _, run in itertools.groupby(segments, key=lambda s: s.get("text", "").strip()):
+        run = list(run)
+        kept += run if len(run) < 4 else run[:1]
+    segments = kept
     if len(segments) < len(result["segments"]):
         print(f"      dropped {len(result['segments']) - len(segments)} "
               "hallucinated segment(s)", flush=True)
@@ -202,9 +211,9 @@ def main():
                         "(default: turbo)")
     p.add_argument("--lang", default=None, help="language code e.g. fr, en (default: auto)")
     p.add_argument("--device", default="cpu", help="cpu | cuda | mps (default: cpu)")
-    p.add_argument("--beam-size", type=int, default=1, metavar="N",
-                   help="beam search with N candidates, e.g. 5: maybe slightly more "
-                        "accurate, much slower (default: 1 = greedy)")
+    p.add_argument("--beam-size", type=int, default=5, metavar="N",
+                   help="beam search with N candidates (default: 5); 1 = greedy, much "
+                        "faster but can loop on one word and lose long stretches")
     p.add_argument("--vad", nargs="?", const="auditok", default=False,
                    choices=["auditok", "silero"],
                    help="segment on detected speech: fixes smeared timings "

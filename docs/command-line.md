@@ -153,7 +153,7 @@ uv run scripts/review_subs.py IMG_20612.words.json --print
 Opens a small GUI so you can fix misheard words (Whisper loves to hear "Grok"
 as "Grog"). Corrections are written back onto the original timings — a line
 you leave the same length stays perfectly in sync; change a line's word count
-and only that line's timing is re-spread. Then rebuild the `.ass` from the
+and only the words you changed get approximate timings. Then rebuild the `.ass` from the
 corrected words (no re-transcribing):
 
 ```bash
@@ -200,7 +200,7 @@ first  for  you  know  for  war  we  wanted
 | `--preset` | `yellow` | highlight color: `yellow · cyan · green · pink · orange` |
 | `--font` | `Helvetica Neue` | any installed font |
 | `--fontsize` | `64` | at 1080p |
-| `--beam-size` | `1` | `1` is greedy decoding; `5` is beam search, maybe slightly more accurate but much slower (word timing becomes a second pass) |
+| `--beam-size` | `5` | beam search; `1` is greedy decoding, much faster but it can get stuck repeating a word and lose long stretches of speech |
 | `--vad` | off | segment on detected speech (`--vad` = auditok, `--vad silero`); known hallucinations ("Sous-titrage…", "subtitles by…") are always dropped |
 | `--max-chars` | `38` | line length before wrapping |
 | `--max-words` | `9` | words per line cap |
