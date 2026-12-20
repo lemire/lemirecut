@@ -16,7 +16,7 @@ Karaoke Studio — the app: record, transcribe, review and burn in one window.
 Pages:
   Record      pick a window or the entire screen (with or without the teleprompter overlay) and
               record it — record.py / recordprompt.py
-  Pipeline    all of the steps below in order, pausing on the review tab
+  Pipeline    all of the steps below in order, unattended; can pause for a review
   Transcribe  whisper-timestamped -> karaoke .ass (+ .words.json) with every
               styling flag exposed — generate_subs.py
   Review      fix misheard words, optionally with Grok 4.6 first; corrections
@@ -39,6 +39,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))   # the scripts
@@ -47,7 +48,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import pysubs2
-from PySide6.QtCore import QObject, QSettings, QSize, Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QObject, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QAction, QColor, QDesktopServices, QFont, QIcon, QKeySequence, QShortcut, QTextCharFormat,
     QTextCursor, QTextFormat,
@@ -460,7 +461,7 @@ class RecordTab(Tab):
 
     def on_busy(self, busy):
         super().on_busy(busy)
-        self.stop_btn.setEnabled(busy)
+        self.stop_btn.setEnabled(busy and not self.app.pipeline_tab.active)
 
     def _update_source(self):
         """The window list and size only matter when recording one window."""
@@ -1172,9 +1173,7 @@ class ReviewTab(Tab):
                     "Grok's corrections are in the Review tab — not saved yet")
         else:
             self.note.setText(note or "Grok returned nothing — keeping Whisper.")
-        if self.app.pipeline_tab.waiting:
-            self.banner_label.setText(
-                "Pipeline paused: review the transcript, then continue. " + (note or ""))
+        self.app.pipeline_tab.grok_done(note, error)
 
     # -- saving ------------------------------------------------------------
     def save_words(self):
@@ -1614,186 +1613,403 @@ class BurnTab(Tab):
 
 
 # ---------------------------------------------------------------- pipeline
+def clock(seconds):
+    m, sec = divmod(int(seconds), 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02}:{sec:02}" if h else f"{m}:{sec:02}"
+
+
+class StepRow(QWidget):
+    """One pipeline step: badge, name, time taken, what it is doing, progress."""
+
+    def __init__(self, n, name):
+        super().__init__()
+        self.n, self.began = n, None
+        self.badge, self.name = QLabel(str(n)), QLabel(name)
+        self.badge.setFixedSize(24, 24)
+        self.badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.badge.setProperty("role", "badge")
+        self.name.setProperty("role", "step")
+        self.time, self.detail = hint(""), hint("")
+        self.time.setWordWrap(False)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(6)
+        col = QVBoxLayout()
+        col.setSpacing(4)
+        head = QHBoxLayout()
+        head.addWidget(self.name, 1)
+        head.addWidget(self.time)
+        col.addLayout(head)
+        col.addWidget(self.detail)
+        col.addWidget(self.bar)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(12)
+        row.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignTop)
+        row.addLayout(col, 1)
+        self.set_state("")
+
+    def set_state(self, state, detail=""):
+        """state: "" (to do), now, done, skipped or failed."""
+        if state == "now":
+            self.began = time.monotonic()
+        elif state in ("", "skipped"):
+            self.began = None
+        self.tick()
+        self.badge.setText({"done": "✓", "failed": "!", "skipped": "–"}.get(
+            state, str(self.n)))
+        theme.restyle(self.badge, state=state)
+        theme.restyle(self.name, state=state)
+        self.say(detail)
+        self.bar.setVisible(state == "now")
+        self.busy()
+
+    def say(self, text):
+        self.detail.setText(text)
+        self.detail.setVisible(bool(text))
+
+    def busy(self):
+        self.bar.setRange(0, 0)      # moving, without a percentage
+
+    def percent(self, value):
+        self.bar.setRange(0, 100)
+        self.bar.setValue(min(value, 100))
+
+    def tick(self):
+        self.time.setText(clock(time.monotonic() - self.began) if self.began else "")
+
+
 class PipelineTab(Tab):
-    """karaoke.sh, with the review pause landing on the Review tab."""
+    """karaoke.sh in one page: every step runs by itself and reports here."""
 
     STEPS = [("transcribe", "Transcribe the video"),
+             ("grok", "Correct the transcript with Grok"),
              ("review", "Review the transcript"),
              ("rebuild", "Rebuild the subtitles"),
              ("burn", "Burn them into the video")]
 
     def __init__(self, app):
         super().__init__(app)
-        self.waiting = False
-        self._active = False
+        self.active = False          # from Run until done, failed or cancelled
+        self.waiting = False         # paused for the review
+        self.current = None          # key of the step under way
+        self._stopped = False        # the user pressed Stop
+        self._beam = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
-        box = QGroupBox("Options")
-        form = make_form(box)
-        self.grok_cb = QCheckBox("Let Grok 4.6 correct the transcript first")
-        self.review_cb = QCheckBox("Pause on the Review tab before burning")
-        self.review_cb.setChecked(True)
-        form.addRow("Review", self.grok_cb)
+        self.options = QGroupBox("Options")
+        form = make_form(self.options)
+        self.grok_cb = QCheckBox("Let Grok 4.6 correct the transcript")
+        self.review_cb = QCheckBox("Pause so I can review the transcript before burning")
+        form.addRow("", self.grok_cb)
         form.addRow("", self.review_cb)
-        form.addRow("", hint("Transcription options come from the Transcribe tab, "
-                             "render options from the Burn tab."))
-        layout.addWidget(box)
+        form.addRow("", hint("Transcription options come from the Transcribe page, "
+                             "render options from the Burn page."))
+        layout.addWidget(self.options)
 
         progress = QGroupBox("Steps")
         rows = QVBoxLayout(progress)
         rows.setSpacing(12)
         self.steps = {}
         for n, (key, label) in enumerate(self.STEPS, 1):
-            badge, text = QLabel(str(n)), QLabel(label)
-            badge.setFixedSize(24, 24)
-            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            badge.setProperty("role", "badge")
-            text.setProperty("role", "step")
-            line = QHBoxLayout()
-            line.setSpacing(12)
-            line.addWidget(badge)
-            line.addWidget(text, 1)
-            rows.addLayout(line)
-            self.steps[key] = (n, badge, text)
+            self.steps[key] = StepRow(n, label)
+            rows.addWidget(self.steps[key])
         layout.addWidget(progress)
-        self.steps_label = hint("")
-        self.steps_label.hide()
-        layout.addWidget(self.steps_label)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        self.summary.hide()
+        layout.addWidget(self.summary)
 
         buttons = QHBoxLayout()
         self.run_btn = button("Run pipeline", self.start, "primary")
-        self.cancel_btn = QPushButton("Cancel")
-        self.cancel_btn.setEnabled(False)
-        self.cancel_btn.clicked.connect(self.cancel)
-        buttons.addWidget(self.run_btn)
-        buttons.addWidget(self.cancel_btn)
+        self.continue_btn = button("Continue", lambda: self.resume(True), "primary")
+        self.review_btn = button("Open the transcript", self._open_review)
+        self.cancel_btn = button("Cancel", self.cancel)
+        self.open_btn = button("Open the video", app.burn_tab._open_result)
+        for b in (self.run_btn, self.continue_btn, self.review_btn,
+                  self.cancel_btn, self.open_btn):
+            buttons.addWidget(b)
         buttons.addStretch(1)
         layout.addLayout(buttons)
         layout.addStretch(1)
         self.run_buttons = [self.run_btn]
+        self.open_btn.hide()
+        self._sync_buttons()
 
-    def _step(self, current):
-        """Mark the steps before `current` as done; "done" marks them all."""
-        self.steps_label.hide()
-        keys = list(self.steps)
-        now = len(keys) if current == "done" else keys.index(current)
-        for i, (n, badge, text) in enumerate(self.steps.values()):
-            state = "done" if i < now else "now" if i == now else ""
-            badge.setText("✓" if state == "done" else str(n))
-            theme.restyle(badge, state=state)
-            theme.restyle(text, state=state)
+        self.timer = QTimer(self)
+        self.timer.setInterval(1000)
+        self.timer.timeout.connect(lambda: self.steps[self.current].tick())
+        app.runner.chunk.connect(self._on_output)
+        app.stop_sent.connect(self._on_stop)
 
+    # -- state -------------------------------------------------------------
+    def _sync_buttons(self):
+        self.options.setEnabled(not self.active)
+        self.run_btn.setVisible(not self.active)
+        self.cancel_btn.setVisible(self.active)
+        self.continue_btn.setVisible(self.waiting)
+        self.review_btn.setVisible(self.waiting)
+
+    def _enter(self, key, detail):
+        self.current = key
+        self.steps[key].set_state("now", detail)
+
+    def _leave(self, detail="", state="done"):
+        self.steps[self.current].set_state(state, detail)
+
+    def _launch(self, argv, on_done, label):
+        """Run a script for the current step; failing to start ends the pipeline."""
+        self._stopped = False
+        if self.app.run(argv, on_done=on_done, label=label):
+            return True
+        self._fail("another job is running")
+        return False
+
+    def _on_stop(self, sent):
+        if sent:
+            self._stopped = True
+
+    def _ok(self, rc, what):
+        """Can the pipeline go on after a script ended?"""
+        if not self.active:
+            return False
+        if rc != 0:
+            self._fail("stopped" if self._stopped else
+                       f"{what} failed (the log below has the details)")
+            return False
+        return self._same_project()
+
+    def _same_project(self):
+        if (self.app.video(), self.app.ass(), self.app.words()) == self.project:
+            return True
+        self._fail("the project files changed meanwhile")
+        return False
+
+    # -- what the scripts say ----------------------------------------------
+    def _on_output(self, text, transient):
+        text = text.strip()
+        if not self.active or not text or self.current not in ("transcribe", "burn"):
+            return
+        row = self.steps[self.current]
+        m = Studio.PROGRESS_RE.search(text) if transient else None
+        if self.current == "burn":
+            if m:
+                row.percent(int(m.group(1)))
+                row.say("Rendering: " + " ".join(
+                    text.removeprefix("burning").split()))
+            return
+        if m and "B/s" in text:
+            row.percent(int(m.group(1)))
+            row.say(f"Downloading the speech model (first time only): {m.group(1)}%")
+        elif m:
+            done = int(m.group(1))
+            left = re.search(r"<([\d:]+)", text)
+            if done >= 100:
+                row.busy()
+                row.say("Timing each word. This takes about as long again, and reports "
+                        "no progress…" if self._beam else "Finishing the transcript…")
+            else:
+                row.percent(done)
+                row.say(f"Listening: {done}%"
+                        + (f", about {left.group(1)} left" if left else ""))
+        elif text.startswith("[1/3]"):
+            row.say("Loading the speech model…")
+        elif text.startswith("[2/3]"):
+            row.busy()
+            row.say("Reading the audio…")
+        elif text.startswith("[3/3]"):
+            row.busy()
+            row.say("Building the subtitles…")
+
+    # -- the steps ---------------------------------------------------------
     def start(self):
         video = self.app.require_video()
-        if not video:
+        if not video or self.active:
+            return
+        burn = self.app.burn_tab
+        out = burn.output_for(video)
+        if os.path.exists(out) and not burn.overwrite.isChecked():
+            # Better now than after the whole transcription.
+            QMessageBox.warning(self, "The result already exists",
+                                f"{out} exists, and the Burn page is set not to "
+                                "overwrite it.")
             return
         if not self.app.review_tab.confirm_replace():
             return
-        self._active = True
-        self.cancel_btn.setEnabled(True)
-        self._step("transcribe")
+        self.project = (video, self.app.ass(), self.app.words())
+        self.began = time.monotonic()
+        self._beam = self.app.transcribe_tab.beam.isChecked()
+        self._edited = False         # do the words differ from the .ass?
+        self.active = True
+        for row in self.steps.values():
+            row.set_state("")
+        self.summary.hide()
+        self.open_btn.hide()
+        self._sync_buttons()
+        self._enter("transcribe", "Starting…")
+        self.timer.start()
+        self.app.review_tab.set_locked(True)
         argv = self.app.transcribe_tab.build_argv(video, self.app.ass())
-        if self.app.run(argv, on_done=self._after_transcribe,
-                        label="pipeline: transcribing…"):
-            self.app.review_tab.set_locked(True)
+        if not self._launch(argv, self._after_transcribe, "pipeline: transcribing…"):
+            self.app.review_tab.set_locked(False)
 
     def _after_transcribe(self, rc):
-        self.app.review_tab.set_locked(False)
-        if not self._active:
+        review = self.app.review_tab
+        review.set_locked(False)
+        if not self._ok(rc, "transcription"):
             return
-        if rc != 0:
-            return self._fail("transcription failed")
         self.app.subtitles_tab.load(self.app.ass(), quiet=True)
+        if not review.load(self.app.words(), quiet=True):
+            return self._fail("the transcript could not be read")
+        self._leave(f"{len(review.words):,} words in {len(review.groups):,} lines")
+        if not self.grok_cb.isChecked():
+            self.steps["grok"].set_state("skipped", "Turned off")
+            return self._review()
+        self._enter("grok", "Waiting for Grok's corrections…")
+        review.ask_grok()
+        if review.grok_thread is None:       # the key is gone
+            self._leave("No xAI key: keeping Whisper's words", "skipped")
+            self._review()
+
+    def grok_done(self, note, error):
+        """The Review page has Grok's answer in its editor."""
+        if not self.active or self.current != "grok" or not self._same_project():
+            return
+        if error:                    # optional step: carry on without it
+            self._leave(f"Grok failed ({error}): keeping Whisper's words", "failed")
+            return self._review()
+        if not self._save_words():
+            return
+        self._leave(note or "No corrections")
+        self._review()
+
+    def _save_words(self):
+        review = self.app.review_tab
+        if review.dirty():
+            if not review.save_words():
+                self._fail("the corrections could not be saved")
+                return False
+            self._edited = True
+        return True
+
+    def _review(self):
         if not self.review_cb.isChecked():
-            return self._burn()
-        if not self.app.review_tab.load(self.app.words(), quiet=True):
-            self.app.log.append_line("no word timings to review — burning as-is")
-            return self._burn()
-        self._step("review")
+            self.steps["review"].set_state("skipped", "Turned off")
+            return self._rebuild()
+        self._enter("review", "Your turn: open the transcript to fix misheard words, "
+                              "or continue.")
+        self.steps["review"].bar.hide()
         self.waiting = True
+        self._sync_buttons()
         review = self.app.review_tab
         review.banner_label.setText(
             "Pipeline paused: fix any misheard words, then continue.")
         review.banner.show()
-        self.app.tabs.setCurrentWidget(review)
-        self.app.status.showMessage("pipeline paused — review the transcript")
-        if self.grok_cb.isChecked():
-            review.ask_grok()
+        self.app.status.showMessage("pipeline paused: review the transcript")
+        QApplication.alert(self.app)
+
+    def _open_review(self):
+        self.app.tabs.setCurrentWidget(self.app.review_tab)
+
+    def resume(self, save):
+        """Continue after the review, with the corrections or without them."""
+        if not self.waiting:
+            return
+        review = self.app.review_tab
+        if not review.abandon_grok() or not self._same_project():
+            return
+        if save:
+            was_dirty = review.dirty()
+            if not review.save_words():
+                return               # it said why; still paused
+            self._edited |= was_dirty
+        else:
+            review.revert()
+        # The words may also have been saved from the Review page itself.
+        words, ass = self.app.words(), self.app.ass()
+        if os.path.getmtime(words) > os.path.getmtime(ass):
+            self._edited = True
+        self.waiting = False
+        review.banner.hide()
+        self._sync_buttons()
+        self.app.tabs.setCurrentWidget(self)
+        self._leave("Reviewed" if save else "Skipped", "done" if save else "skipped")
+        self._rebuild()
+
+    def _rebuild(self):
+        if not self._edited:
+            self.steps["rebuild"].set_state("skipped", "Not needed: no corrections")
+            return self._burn()
+        self._enter("rebuild", "Applying the corrections…")
+        argv = self.app.transcribe_tab.build_argv(self.app.video(), self.app.ass(),
+                                                  from_words=self.app.words())
+        self._launch(argv, self._after_rebuild, "pipeline: rebuilding…")
+
+    def _after_rebuild(self, rc):
+        if not self._ok(rc, "rebuilding the subtitles"):
+            return
+        self.app.subtitles_tab.load(self.app.ass(), quiet=True)
+        self._leave("Corrections applied")
+        self._burn()
+
+    def _burn(self):
+        burn = self.app.burn_tab
+        video = self.app.video()
+        burn._last_output = burn.output_for(video)
+        self._enter("burn", "Finding where the speech starts and ends…"
+                    if burn.trim.isChecked() else "Starting…")
+        self._launch(burn.build_argv(video, self.app.ass(), burn._last_output),
+                     self._after_burn, "pipeline: burning…")
+
+    def _after_burn(self, rc):
+        if not self._ok(rc, "burning"):
+            return
+        burn = self.app.burn_tab
+        self._leave("Finished")
+        self._end(f"Done in {clock(time.monotonic() - self.began)}. "
+                  f"The video is {burn._last_output}")
+        burn._done(rc)
+        self.open_btn.show()
+        burn._open_result()
+
+    # -- the end -----------------------------------------------------------
+    def _end(self, message):
+        self.active = self.waiting = False
+        self.timer.stop()
+        self.app.review_tab.banner.hide()
+        self._sync_buttons()
+        self.app.refresh_busy()
+        self.summary.setText(message)
+        self.summary.show()
+        self.app.status.showMessage(message, 10000)
+        QApplication.alert(self.app)
+
+    def _fail(self, why):
+        if not self.active:
+            return
+        self._leave(why[0].upper() + why[1:], "failed")
+        self._end(f"Pipeline stopped: {why}.")
+
+    def cancel(self):
+        if not self.active:
+            return
+        review = self.app.review_tab
+        if self.current == "grok" and review.grok_thread is not None:
+            review.grok_thread = None        # nobody waits for the answer now
+            review.note.setText("Grok's corrections were cancelled.")
+            review._update_lock()
+        running = self.app.runner.running
+        self._fail("cancelled")
+        if running:
+            self.app.stop_job()
 
     def grok_changed(self, ready):
         self.grok_cb.setEnabled(ready)
         self.grok_cb.setChecked(ready)
         self.grok_cb.setToolTip("" if ready else "Needs an xAI key in credentials.txt")
-
-    def resume(self, save):
-        """Called from the Review tab banner: continue (save) or skip."""
-        if not self.waiting:
-            return
-        if self.app.runner.running:
-            QMessageBox.warning(self, "Busy",
-                                "Another step is still running — stop it first.")
-            return
-        review = self.app.review_tab
-        if not review.abandon_grok():
-            return
-        if save:
-            if not review.save_words():
-                return
-        elif review.settle() is None:
-            return
-        self.waiting = False
-        review.banner.hide()
-        self._step("rebuild")
-        video = self.app.video()
-        argv = self.app.transcribe_tab.build_argv(video, self.app.ass(),
-                                                  from_words=self.app.words())
-        self.app.run(argv, on_done=self._after_rebuild, label="pipeline: rebuilding…")
-
-    def _after_rebuild(self, rc):
-        if not self._active:
-            return
-        if rc != 0:
-            return self._fail("rebuilding the subtitles failed")
-        self.app.subtitles_tab.load(self.app.ass(), quiet=True)
-        self._burn()
-
-    def _burn(self):
-        self._step("burn")
-        video = self.app.video()
-        burn = self.app.burn_tab
-        burn._last_output = burn.output_for(video)
-        argv = burn.build_argv(video, self.app.ass(), burn._last_output)
-        self.app.tabs.setCurrentWidget(burn)
-        self.app.run(argv, on_done=self._after_burn, label="pipeline: burning…")
-
-    def _after_burn(self, rc):
-        if not self._active:
-            return
-        if rc != 0:
-            return self._fail("burning failed")
-        self._active = False
-        self.cancel_btn.setEnabled(False)
-        self._step("done")
-        self.app.burn_tab._done(rc)
-        self.app.status.showMessage(
-            f"pipeline done → {self.app.burn_tab._last_output}", 10000)
-        self.app.burn_tab._open_result()
-
-    def _fail(self, why):
-        self._active = False
-        self.waiting = False
-        self.app.review_tab.banner.hide()
-        self.cancel_btn.setEnabled(False)
-        self.steps_label.setText(f"Pipeline stopped: {why}")
-        self.steps_label.show()
-        self.app.status.showMessage(f"pipeline stopped: {why}", 10000)
-
-    def cancel(self):
-        if self.app.runner.running:
-            self.app.stop_job()
-        self._fail("cancelled")
 
 
 # ----------------------------------------------------------------- window
@@ -2198,7 +2414,11 @@ class Studio(QMainWindow):
         self.stop_btn.setText("Stop")
         self.stop_btn.setVisible(busy)
         self.stop_sent.emit(False)
-        self.busy_changed.emit(busy)
+        self.refresh_busy()
+
+    def refresh_busy(self):
+        """No other job may start between two steps of the pipeline either."""
+        self.busy_changed.emit(self.runner.running or self.pipeline_tab.active)
 
     def closeEvent(self, event):
         # No time to rebuild when quitting; the next burn offers to.
@@ -2223,9 +2443,9 @@ class Guide(QDialog):
         ("Record", "Pick a window or the entire screen, then press <b>Start recording</b>. "
          "Already have a video? Choose it at the top of the window instead."),
         ("Run the pipeline", "On the <b>Pipeline</b> page, press <b>Run pipeline</b>. It "
-         "turns your speech into timed words, which can take a while."),
-        ("Review", "The pipeline stops so you can fix misheard words. Then press "
-         "<b>Save and continue</b>."),
+         "does everything by itself and shows what it is doing. You can leave it alone."),
+        ("Review, if you like", "Tick the pause for review, and the pipeline waits while "
+         "you fix misheard words."),
         ("Watch the result", "The subtitles are burned into a copy of the video, which "
          "opens when it is ready. Your original is not changed."),
     ]
@@ -2251,10 +2471,10 @@ class Guide(QDialog):
         notes.setContentsMargins(12, 10, 12, 10)
         notes.setSpacing(10)
         notes.addWidget(self._text(
-            "<b>Grok is on.</b> It corrects the transcript before you review it. The "
+            "<b>Grok is on.</b> It corrects the transcript for you. The "
             "transcript is sent to xAI." if app.grok_ready else
             "<b>Grok is off.</b> With an xAI key in <b>credentials.txt</b>, it corrects "
-            "the transcript before you review it. This is optional, but saves time."))
+            "the transcript for you. This is optional, but saves time."))
         notes.addWidget(self._text(
             "<b>The other pages are optional.</b> Transcribe sets how the subtitles look, "
             "Subtitles edits them one by one, and Burn sets the quality and the trimming."))

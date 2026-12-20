@@ -59,6 +59,8 @@ QLabel[role="step"][state="done"] { color: $text; }
 QLabel[role="badge"] { background: $line; color: $dim; border-radius: 12px; font-weight: 600; }
 QLabel[role="badge"][state="now"] { background: $accent; color: $on_accent; }
 QLabel[role="badge"][state="done"] { background: $ok; color: $card; }
+QLabel[role="badge"][state="failed"] { background: $danger; color: $card; }
+QLabel[role="step"][state="failed"] { color: $danger; }
 
 QGroupBox { background: $card; border: 1px solid $line; border-radius: 10px;
             margin-top: 26px; padding: 8px 6px; }

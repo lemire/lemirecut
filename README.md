@@ -36,10 +36,11 @@ Run `./install_app.sh` again only if you move the folder or change `app/`.
    Press **Stop and composite** when you're done. Already have a video? Choose it
    at the top of the window instead.
 2. **Run the pipeline.** On the **Pipeline** page, press **Run pipeline**. It
-   transcribes the video, then stops on the Review page.
-3. **Review.** Fix misheard words, then press **Save and continue**. The subtitles
-   are burned in and the finished video opens. It is saved next to the original,
-   with `_subbed` added to its name.
+   transcribes the video, corrects the transcript with Grok if you have a key, and
+   burns in the subtitles, showing its progress at each step. The finished video then
+   opens. It is saved next to the original, with `_subbed` added to its name.
+3. **Review, if you like.** Tick **Pause so I can review the transcript before
+   burning**, and the pipeline waits while you fix misheard words.
 
 ## The pages
 
@@ -48,7 +49,7 @@ Switch with the sidebar or ⌘1 to ⌘6.
 | Page | What it does |
 |------|--------------|
 | **Record** | Records a window or the entire screen with your microphone, and your webcam in a corner. While the mouse moves, a window in the upper right shows the area around it at 2×; you can change the level, zoom the whole picture instead, or turn it off. |
-| **Pipeline** | Does all the steps below in order. You can turn off Grok's corrections or the pause for review. |
+| **Pipeline** | Does all the steps below by itself, and shows the progress of each. You can turn off Grok's corrections, or ask for a pause to review the transcript. |
 | **Transcribe** | Sets the Whisper model, the language, and how the subtitles look. **Rebuild subtitles only** applies a new look without transcribing again. |
 | **Review** | Corrects the transcript; the timings follow. Changed lines are highlighted, ⌘F searches, and you are asked to save before leaving with unsaved corrections. |
 | **Subtitles** | Edits single subtitles: text, timing, style. |
