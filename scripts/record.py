@@ -34,6 +34,7 @@ from Foundation import NSURL, NSRunLoop, NSDate
 import AVFoundation
 import ffmpeg
 
+import campreview
 import zoomfx
 
 OUTPUT = "window_recording.mp4"
@@ -146,6 +147,7 @@ def first_start_time(log_path):
 search = None
 target_size = DEFAULT_SIZE
 zoom_enabled = True
+preview_enabled = True    # live webcam picture while recording
 zoom = None               # None: the style's default level
 zoom_style = zoomfx.DEFAULT_STYLE
 window_id = None
@@ -158,6 +160,8 @@ while i < len(argv):
     m = re.fullmatch(r"(\d+)x(\d+)", arg)
     if arg == "--no-zoom":
         zoom_enabled = False
+    elif arg == "--no-preview":
+        preview_enabled = False
     elif arg == "--zoom":
         i += 1
         zoom = zoomfx.parse_zoom(argv[i] if i < len(argv) else "")
@@ -254,6 +258,8 @@ x2, y2 = min(x + w, disp_w), min(y + h, disp_h)
 x, y = max(x, 0), max(y, 0)
 w, h = x2 - x, y2 - y
 
+region = (x, y, w, h)  # recorded area in points, for the webcam preview
+
 # Window bounds are in points; screen capture is in pixels (2x on Retina).
 display = CGMainDisplayID()
 scale = CGDisplayModeGetPixelWidth(CGDisplayCopyDisplayMode(display)) // CGDisplayPixelsWide(display)
@@ -305,16 +311,13 @@ def start_mic(path):
     rec.record()
     return rec, t0
 
-cam_in = ffmpeg.input(
-    "0",  # [0] Caméra MacBook Pro (matching by accented name fails)
-    f="avfoundation", framerate=30,
-    video_size=(1920, 1080),  # tuple! ffmpeg-python unpacks a string into "1x9".
-                              # Without size+format the camera opens at 3fps portrait.
-    pixel_format="nv12",
-)
+cam_in = campreview.camera()
 cam_out = ffmpeg.output(
     cam_in, cam_file, vcodec="h264_videotoolbox",
-).global_args("-nostdin")
+)
+if preview_enabled:
+    cam_out = campreview.with_preview(cam_in, cam_out)
+cam_out = cam_out.global_args("-nostdin")
 
 def start_capture(stream, log_path, tries=1):
     """Launch an ffmpeg capture and wait until it actually starts encoding."""
@@ -335,11 +338,20 @@ def start_capture(stream, log_path, tries=1):
         time.sleep(1)  # camera may need a moment to free up before a retry
     return None
 
+# Shown before the screen capture starts, and outside the recorded area:
+# this capture would record it (see campreview.py).
+preview = campreview.Preview(region) if preview_enabled else None
+if preview and not preview.shown:
+    print("No webcam preview: there is no room for it outside the recorded area.")
+
 # Start the webcam first: opening both capture sessions at the same instant
 # makes the camera fail with an I/O error.
 cam_proc = start_capture(cam_out, cam_log, tries=3)
 if cam_proc is None:
     print("Webcam capture failed to start — recording screen only.")
+    if preview:
+        preview.close()
+        preview = None
 # Mic before the screen, so the audio track always covers the whole video.
 mic_rec, t_mic = start_mic(mic_file)
 screen_proc = start_capture(screen_out, screen_log)
@@ -364,6 +376,8 @@ mouse_samples = []  # sampled on the capture clock for the zoom effect
 while procs[0].poll() is None and not _stop["flag"]:
     loc = CGEventGetLocation(CGEventCreate(None))
     mouse_samples.append((time.monotonic(), loc.x, loc.y))
+    if preview:
+        preview.tick()
     # Pump the runloop instead of sleeping: AVAudioRecorder is a Cocoa
     # object and needs it serviced to keep writing.
     NSRunLoop.currentRunLoop().runUntilDate_(
@@ -381,6 +395,8 @@ for p in procs:
     except subprocess.TimeoutExpired:
         p.terminate()
         p.wait()
+if preview:
+    preview.close()
 print("\nRecording stopped, compositing (Ctrl-C is ignored until it finishes)...")
 
 def run_ffmpeg(out):
@@ -484,10 +500,10 @@ else:
     )
     scr = ffmpeg.input(screen_file)
     cam = ffmpeg.input(cam_file, itsoffset=offset)
-    small = (cam.video.filter("scale", cam_w, -2)
-                      .filter("format", "yuva420p")
-                      .filter("geq", lum="lum(X,Y)", cb="cb(X,Y)",
-                              cr="cr(X,Y)", a=rounded))
+    small = (campreview.mirrored(cam.video.filter("scale", cam_w, -2))
+             .filter("format", "yuva420p")
+             .filter("geq", lum="lum(X,Y)", cb="cb(X,Y)",
+                     cr="cr(X,Y)", a=rounded))
     video = ffmpeg.filter(
         [with_zoom(scr.video), small], "overlay",
         x=f"W-w-{margin}", y=f"H-h-{margin}", eof_action="repeat",
@@ -506,7 +522,7 @@ else:
 
 # Keep the camera log around when the webcam failed, for diagnosis.
 cleanup = ([screen_file, cam_file, mic_file, screen_log]
-           + zoomfx.TEMP_FILES
+           + zoomfx.TEMP_FILES + campreview.TEMP_FILES
            + ([cam_log] if have_cam else []))
 for f in cleanup:
     if os.path.exists(f):

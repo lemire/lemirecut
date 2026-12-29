@@ -72,6 +72,7 @@ What happens on a run:
 | `--zoom <n>` | zoom level while the mouse moves, from 1 to 10 (default `2`, or `1.5` with `--zoom-style full`) |
 | `--zoom-style <s>` | `inset`: a zoom window in the upper right (default); `full`: the whole picture |
 | `--no-zoom` | disable the mouse-following zoom |
+| `--no-preview` | do not show the webcam live while recording |
 | `--window-id <n>` | record that exact window, skipping the menu (what the GUI uses) |
 | `--list-json` | print the window list as JSON and exit |
 | `-o`, `--output <file>` | write somewhere other than `window_recording.mp4` |
@@ -88,6 +89,14 @@ app): **Screen Recording** (capture), **Microphone** (audio), **Camera**
 
 - Keep the window visible while recording: the capture crops the *screen*, so
   covering or moving the window records whatever replaces it.
+- A small window next to the recorded area shows the webcam live. It is not in
+  the video: this capture records everything on that part of the screen, so the
+  preview is only shown where there is room outside it. With `--screen` that
+  takes a second display; `recordprompt.py` can always show it.
+- The webcam is flipped left/right, like a mirror, in the video and in the live
+  preview: pointing to the right of the screen points to the right in the video.
+  Text held up to the camera reads backwards; set `MIRROR = False` in
+  `campreview.py` to turn it off.
 - If the webcam fails to start, the recording continues screen-only and the
   reason lands in `.cam_tmp.log`.
 - It uses the default microphone, the first camera (index `0`) and the main

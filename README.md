@@ -48,7 +48,7 @@ Switch with the sidebar or ⌘1 to ⌘6.
 
 | Page | What it does |
 |------|--------------|
-| **Record** | Records a window or the entire screen with your microphone, and your webcam in a corner. While the mouse moves, a window in the upper right shows the area around it at 2×; you can change the level, zoom the whole picture instead, or turn it off. |
+| **Record** | Records a window or the entire screen with your microphone, and your webcam in a corner. A small window shows the webcam live as soon as you open the page, so that you can get ready, and stays next to the recorded area while you record; it is not in the video. While the mouse moves, a window in the upper right shows the area around it at 2×; you can change the level, zoom the whole picture instead, or turn it off. |
 | **Pipeline** | Does all the steps below by itself, and shows the progress of each. You can turn off Grok's corrections, or ask for a pause to review the transcript. |
 | **Transcribe** | Sets the Whisper model, the language, and how the subtitles look. **Rebuild subtitles only** applies a new look without transcribing again. |
 | **Review** | Corrects the transcript; the timings follow. Changed lines are highlighted, ⌘F searches, and you are asked to save before leaving with unsaved corrections. |

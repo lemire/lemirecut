@@ -234,6 +234,41 @@ class Runner(QObject):
             pass
 
 
+class WebcamWindow:
+    """campreview.py on its own: the webcam, live, before a recording."""
+
+    def __init__(self):
+        self.proc = None
+
+    def start(self, beside):
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        try:
+            self.proc = subprocess.Popen(
+                script_cmd("campreview.py")
+                + ["--beside", ",".join(str(v) for v in beside.getRect()),
+                   "--parent", str(os.getpid())],
+                cwd=ROOT, env=child_env(), stdin=subprocess.DEVNULL,
+                start_new_session=True)
+        except OSError:                # no uv: the rest of the app says so
+            self.proc = None
+
+    def stop(self):
+        """Returns once the camera is free for a recording."""
+        proc, self.proc = self.proc, None
+        if proc is None or proc.poll() is not None:
+            return
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(proc.pid, sig)
+                proc.wait(timeout=4)
+                return
+            except subprocess.TimeoutExpired:
+                continue
+            except (ProcessLookupError, PermissionError):
+                return
+
+
 class LogPane(QPlainTextEdit):
     def __init__(self):
         super().__init__()
@@ -418,6 +453,16 @@ class RecordTab(Tab):
         zl.addStretch(1)
         form.addRow("Effects", zoom_box)
 
+        self.preview_cb = QCheckBox("Show the webcam live, before and during the recording")
+        self.preview_cb.setChecked(True)
+        self.preview_cb.setToolTip(
+            "A small window that is not in the video. You can drag it until the\n"
+            "recording starts; it then moves next to the recorded area.\n"
+            "Recording the entire screen leaves no room for it, unless you use\n"
+            "the teleprompter or have a second display.")
+        self.preview_cb.toggled.connect(lambda _: self.app.sync_webcam())
+        form.addRow("Webcam", self.preview_cb)
+
         self.prompter_cb = QCheckBox("Teleprompter overlay")
         self.prompter_cb.toggled.connect(self._prompter_toggled)
         form.addRow("", self.prompter_cb)
@@ -573,9 +618,12 @@ class RecordTab(Tab):
                      "--zoom-style", self.zoom_style.currentData()]
         else:
             argv.append("--no-zoom")
+        if not self.preview_cb.isChecked():
+            argv.append("--no-preview")
         argv += ["--output", out]
 
         self._pending_output = out if os.path.isabs(out) else os.path.join(ROOT, out)
+        self.app.webcam.stop()       # the recording shows its own
         self.app.run(argv, on_done=self._finished, label="recording — Stop to finish")
 
     def _finished(self, rc):
@@ -2028,6 +2076,7 @@ class Studio(QMainWindow):
         self.runner = Runner(self)
         self.runner.chunk.connect(self._on_chunk)
         self.runner.done.connect(self._job_done)
+        self.webcam = WebcamWindow()
 
         self.log = LogPane()
         self.status = self.statusBar()
@@ -2244,6 +2293,16 @@ class Studio(QMainWindow):
         self.nav.blockSignals(False)
         self.title.setText(self.pages[i][1])
         self.subtitle.setText(self.pages[i][2])
+        self.sync_webcam()
+
+    def sync_webcam(self):
+        """The webcam is on while getting ready to record, and only then."""
+        if (self.isVisible() and self.tabs.currentWidget() is self.record_tab
+                and self.record_tab.preview_cb.isChecked()
+                and not self.runner.running and not self.pipeline_tab.active):
+            self.webcam.start(self.frameGeometry())
+        else:
+            self.webcam.stop()
 
     def theme_changed(self):
         """Redraw what the stylesheet doesn't reach."""
@@ -2418,6 +2477,7 @@ class Studio(QMainWindow):
     def refresh_busy(self):
         """No other job may start between two steps of the pipeline either."""
         self.busy_changed.emit(self.runner.running or self.pipeline_tab.active)
+        self.sync_webcam()
 
     def closeEvent(self, event):
         # No time to rebuild when quitting; the next burn offers to.
@@ -2432,6 +2492,7 @@ class Studio(QMainWindow):
                 event.ignore()
                 return
             self.runner.send(signal.SIGINT)
+        self.webcam.stop()
         event.accept()
 
 
@@ -2529,6 +2590,7 @@ def main():
     app.styleHints().colorSchemeChanged.connect(follow_system)
     win.show()
     win.show_guide_once()
+    win.sync_webcam()
     win.raise_()
     win.activateWindow()
     if sys.platform == "darwin":

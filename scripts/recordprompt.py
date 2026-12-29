@@ -88,6 +88,7 @@ import AVFoundation
 import ScreenCaptureKit as SCK
 import ffmpeg
 
+import campreview
 import zoomfx
 
 OUTPUT = "window_recording.mp4"
@@ -342,17 +343,17 @@ def window_filter(window_id):
     return SCK.SCContentFilter.alloc().initWithDesktopIndependentWindow_(sc_win)
 
 
-def screen_filter(prompter_id):
-    """Content filter recording the main display minus the prompter, or None
-    (never fall back to a stream that would show the prompter)."""
+def screen_filter(excluded_ids):
+    """Content filter recording the main display minus our own windows, or
+    None (never fall back to a stream that would show one of them)."""
     content = get_shareable_content()
     sc_display = next((d for d in content.displays()
                        if d.displayID() == CGMainDisplayID()), None)
-    sc_prompter = find_sc_window(content, prompter_id)
-    if sc_display is None or sc_prompter is None:
+    excluded = [find_sc_window(content, i) for i in excluded_ids]
+    if sc_display is None or None in excluded:
         return None
     return SCK.SCContentFilter.alloc().initWithDisplay_excludingWindows_(
-        sc_display, [sc_prompter])
+        sc_display, excluded)
 
 
 # ----------------------------------------------------------------- prompter
@@ -580,6 +581,7 @@ def parse_args(argv):
     search = None
     target_size = DEFAULT_SIZE
     zoom_enabled = True
+    preview_enabled = True    # live webcam picture while recording
     zoom = None               # None: the style's default level
     zoom_style = zoomfx.DEFAULT_STYLE
     by_line = False
@@ -601,6 +603,8 @@ def parse_args(argv):
             script_path = arg.split("=", 1)[1]
         elif arg == "--no-zoom":
             zoom_enabled = False
+        elif arg == "--no-preview":
+            preview_enabled = False
         elif arg == "--zoom":
             i += 1
             zoom = zoomfx.parse_zoom(argv[i] if i < len(argv) else "")
@@ -644,7 +648,7 @@ def parse_args(argv):
     if not os.path.isfile(script_path):
         sys.exit(f"Script not found: {script_path}")
     return (script_path, search, target_size, zoom_enabled, zoom, zoom_style,
-            by_line, window_id, whole_screen, output)
+            by_line, window_id, whole_screen, preview_enabled, output)
 
 
 # =================================================================== main
@@ -652,7 +656,7 @@ ns_app = NSApplication.sharedApplication()
 ns_app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
 
 (script_path, search, target_size, zoom_enabled, zoom, zoom_style,
- by_line, window_id, whole_screen, OUTPUT) = parse_args(sys.argv[1:])
+ by_line, window_id, whole_screen, preview_enabled, OUTPUT) = parse_args(sys.argv[1:])
 chunks = load_chunks(script_path, by_line=by_line)
 print(f"Script: {script_path}  ({len(chunks)} chunk{'s' if len(chunks) != 1 else ''})",
       flush=True)
@@ -720,6 +724,8 @@ rw, rh = (qw * scale) & ~1, (qh * scale) & ~1
 # ---------------------------------------------------------------- prompter
 prompter = Prompter(chunks)
 prompter.place_on_window(bounds)
+# Neither kind of stream includes the preview, so it may cover the window.
+preview = campreview.Preview(bounds, excluded=True) if preview_enabled else None
 
 
 def _on_next():
@@ -755,7 +761,8 @@ hotkeys = HotkeyPoller(_on_next, _on_prev, _on_restart, _on_stop)
 # --------------------------------------------------------- shareable content
 def make_filter():
     if whole_screen:
-        return screen_filter(prompter.window.windowNumber())
+        return screen_filter([o.window.windowNumber()
+                              for o in (prompter, preview) if o])
     return window_filter(win["id"])
 
 
@@ -763,6 +770,11 @@ sc_filter = make_filter()
 if sc_filter is None:
     # Window list can lag after resize/Space switch; refresh once.
     time.sleep(0.5)
+    sc_filter = make_filter()
+if sc_filter is None and whole_screen and preview:
+    print("No webcam preview: it cannot be excluded from the recording.")
+    preview.close()
+    preview = None
     sc_filter = make_filter()
 if sc_filter is None:
     prompter.close()
@@ -815,15 +827,13 @@ def start_mic(path):
     return rec, t0
 
 
-cam_in = ffmpeg.input(
-    "0",
-    f="avfoundation", framerate=30,
-    video_size=(1920, 1080),
-    pixel_format="nv12",
-)
+cam_in = campreview.camera()
 cam_out = ffmpeg.output(
     cam_in, cam_file, vcodec="h264_videotoolbox",
-).global_args("-nostdin")
+)
+if preview:
+    cam_out = campreview.with_preview(cam_in, cam_out)
+cam_out = cam_out.global_args("-nostdin")
 
 
 def start_ffmpeg_capture(stream, log_path, tries=1):
@@ -848,6 +858,9 @@ def start_ffmpeg_capture(stream, log_path, tries=1):
 cam_proc = start_ffmpeg_capture(cam_out, cam_log, tries=3)
 if cam_proc is None:
     print("Webcam capture failed to start — recording screen only.")
+    if preview:
+        preview.close()
+        preview = None
 
 mic_rec, t_mic = start_mic(mic_file)
 stream, rec_out, rec_delg = start_sck_capture(sc_filter, screen_file, rw, rh)
@@ -874,10 +887,14 @@ while not _stop["flag"]:
     hotkeys.poll()
     loc = CGEventGetLocation(CGEventCreate(None))
     mouse_samples.append((time.monotonic(), loc.x, loc.y))
+    if preview:
+        preview.tick()
     # Keep the prompter glued to the window if it moves/resizes.
     b = current_bounds(win["id"]) if win else None
     if b is not None and b != last_bounds:
         prompter.place_on_window(b)
+        if preview:
+            preview.place(b)
         last_bounds = b
     NSRunLoop.currentRunLoop().runUntilDate_(
         NSDate.dateWithTimeIntervalSinceNow_(1 / 60))
@@ -895,6 +912,8 @@ for p in procs:
             p.wait()
 
 prompter.close()
+if preview:
+    preview.close()
 
 print("\nRecording stopped, compositing (Ctrl-C is ignored until it finishes)...")
 
@@ -997,10 +1016,10 @@ else:
     )
     scr = ffmpeg.input(screen_file)
     cam = ffmpeg.input(cam_file, itsoffset=offset)
-    small = (cam.video.filter("scale", cam_w, -2)
-                      .filter("format", "yuva420p")
-                      .filter("geq", lum="lum(X,Y)", cb="cb(X,Y)",
-                              cr="cr(X,Y)", a=rounded))
+    small = (campreview.mirrored(cam.video.filter("scale", cam_w, -2))
+             .filter("format", "yuva420p")
+             .filter("geq", lum="lum(X,Y)", cb="cb(X,Y)",
+                     cr="cr(X,Y)", a=rounded))
     video = ffmpeg.filter(
         [with_zoom(scr.video), small], "overlay",
         x=f"W-w-{margin}", y=f"H-h-{margin}", eof_action="repeat",
@@ -1019,7 +1038,7 @@ else:
         have_cam = False
         screen_only("webcam composite failed — screen only")
 
-cleanup = [screen_file, cam_file, mic_file] + zoomfx.TEMP_FILES + ([cam_log] if have_cam else [])
+cleanup = [screen_file, cam_file, mic_file] + zoomfx.TEMP_FILES + campreview.TEMP_FILES + ([cam_log] if have_cam else [])
 for f in cleanup:
     if os.path.exists(f):
         os.remove(f)
